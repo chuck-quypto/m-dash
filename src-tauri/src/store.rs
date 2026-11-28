@@ -1097,8 +1097,11 @@ impl Store {
     ) -> Result<(i64, Vec<Value>), String> {
         let after = self.relay_state(channel)?["pushed"].as_i64().unwrap_or(0);
         let error = |_| "Cannot read usage for the usage channel.".to_string();
+        // Usage channels carry Codex and Claude rows only. Antigravity accounts are named by the
+        // sign-in email, which must never reach the relay.
         let mut query = self.0.prepare("SELECT upload_seq,account,key,occurred_at,surface,model,effort,speed,query_source,agent,input,output,cache_read,cache_write,reasoning,cost_micros
-            FROM usage_events WHERE upload_seq>?1 AND source!='relay' AND occurred_at>=CAST(strftime('%s','now') AS INTEGER)-1209600 ORDER BY upload_seq LIMIT ?2").map_err(error)?;
+            FROM usage_events WHERE upload_seq>?1 AND source!='relay' AND account NOT GLOB 'antigravity:*'
+              AND occurred_at>=CAST(strftime('%s','now') AS INTEGER)-1209600 ORDER BY upload_seq LIMIT ?2").map_err(error)?;
         let candidates = query
             .query_map(params![after, limit.min(200)], |row| {
                 Ok((
@@ -2009,6 +2012,63 @@ mod tests {
             3
         );
         assert_eq!(store.relay_cursor("other").unwrap(), 0);
+    }
+
+    #[test]
+    fn usage_channel_never_sends_antigravity_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
+        let request = crate::usage::Request {
+            surface: "agy-cli".into(),
+            input: 1,
+            ..Default::default()
+        };
+        let now = crate::collector::now() as i64;
+        let antigravity = "antigravity:fixture@example.com";
+        insert_usage(
+            &store.0,
+            antigravity,
+            "antigravity_cli_transcript",
+            "agy:c:1",
+            now,
+            &request,
+        )
+        .unwrap();
+        insert_usage(&store.0, "claude:one", "otel", "claude:r1", now, &request).unwrap();
+        insert_usage(
+            &store.0,
+            antigravity,
+            "antigravity_ide_transcript",
+            "agy:c:2",
+            now,
+            &request,
+        )
+        .unwrap();
+        insert_usage(
+            &store.0,
+            "codex-account",
+            "codex_rollout",
+            "codex:s:1",
+            now,
+            &request,
+        )
+        .unwrap();
+        let (through, rows) = store.unshared_usage("chan", "here", 10).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claude:r1", "codex:s:1"]
+        );
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains("fixture@example.com"));
+        store.mark_shared("chan", through).unwrap();
+        assert!(store
+            .unshared_usage("chan", "here", 10)
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]
