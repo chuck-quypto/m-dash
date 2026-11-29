@@ -64,6 +64,45 @@ test('breakdowns switch rolling ranges, retain keyboard focus and ignore a late 
   assert.equal(document.querySelectorAll('#by-model th[scope="col"]').length, 10);
 });
 
+test('Antigravity shows local requests and Gemini model and project breakdowns', async t => {
+  const { document, window } = await preview(t, window => {
+    const bridge = window.__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    const counts = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    bridge.invoke = async (command, args) => {
+      if (command === 'get_dashboard') {
+        const dashboard = await invoke(command, args);
+        Object.assign(dashboard.antigravity, { observedRequests: 2, observedTokens: 0 });
+        return dashboard;
+      }
+      if (command === 'usage_breakdowns') {
+        const row = { ...counts, providers: ['antigravity'], requests: 2, totalTokens: 0,
+          costMicros: null, pricedRequests: 0, other: false };
+        return { models: [{ ...row, name: 'gemini-3-pro' }], projects: [{ ...row, name: 'engine' }] };
+      }
+      if (command === 'usage_list' && args.provider === 'antigravity') {
+        return { rows: [{ ...counts, at: Date.now() / 1000, where: 'antigravity', model: 'gemini-3-pro', purpose: 'main', costMicros: null }],
+          steps: [], total: 1, page: 0, pageSize: 100, choices: { where: ['antigravity'], model: ['gemini-3-pro'], purpose: ['main'] } };
+      }
+      return invoke(command, args);
+    };
+  });
+  const card = [...document.querySelectorAll('.provider')].find(card => card.querySelector('h3')?.textContent === 'Antigravity');
+  assert.match(card.textContent, /2 local requests/);
+  assert.match(card.textContent, /88% left/);
+  document.querySelector('nav [data-page="usage"]').click();
+  await setImmediate();
+  for (const [section, name] of [['model', 'gemini-3-pro'], ['project', 'engine']]) {
+    const row = document.querySelector(`#by-${section} tbody tr`);
+    assert.deepEqual([...row.cells].slice(0, 3).map(cell => cell.textContent), [name, 'Antigravity', '2']);
+  }
+  const provider = document.querySelector('#usage-provider');
+  provider.value = 'antigravity';
+  provider.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await setImmediate();
+  assert.equal(document.querySelector('.usage-log tbody tr').cells[1].textContent, 'Antigravity');
+});
+
 test('saving alert thresholds validates the pair and updates the overview from the same reading', async t => {
   const { document, window } = await preview(t);
   assert.match(document.querySelector('.support.pacing').textContent, /65% projected unused/);

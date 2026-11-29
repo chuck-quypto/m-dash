@@ -71,7 +71,7 @@ pub struct Settings {
     pub providers: Providers,
     /// None discovers available windows; Some preserves the user's chosen windows.
     pub compact_windows: Option<Vec<CompactWindow>>,
-    /// Reads accounting fields from Codex and Claude Code session logs on this computer.
+    /// Reads accounting fields from Codex, Claude Code, and Antigravity session logs.
     #[serde(default)]
     pub local_logs: bool,
     #[serde(default = "warning_default")]
@@ -170,7 +170,9 @@ mod tests {
                 Some(vec![CompactWindow::CodexWeekly]),
             ),
         ] {
-            let mut saved = json!({"providers": providers});
+            let mut saved = json!({"providers": {
+                "codex": true, "claude": false, "grok": false, "openrouter": false
+            }});
             if let Some(windows) = stored {
                 saved["compactWindows"] = windows;
             }

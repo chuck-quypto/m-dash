@@ -102,7 +102,7 @@ impl Inner {
         let snapshot = match kind {
             Kind::Codex if settings.providers.codex => self.dashboard.snapshot.as_ref()?,
             Kind::Claude if settings.providers.claude => self.dashboard.claude.as_ref()?,
-            Kind::AntigravityCli | Kind::AntigravityDesktop | Kind::AntigravityIde
+            Kind::AntigravityCli | Kind::Antigravity | Kind::AntigravityIde
                 if settings.providers.antigravity =>
             {
                 self.dashboard.antigravity.as_ref()?
@@ -110,7 +110,7 @@ impl Inner {
             Kind::Codex
             | Kind::Claude
             | Kind::AntigravityCli
-            | Kind::AntigravityDesktop
+            | Kind::Antigravity
             | Kind::AntigravityIde => return None,
         };
         confirmed.filter(|account| snapshot["accountId"].as_str() == Some(*account))
@@ -1065,7 +1065,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         (Kind::Codex, codex_log_account.as_deref()),
         (Kind::Claude, claude_log_account),
         (Kind::AntigravityCli, antigravity_log_account),
-        (Kind::AntigravityDesktop, antigravity_log_account),
+        (Kind::Antigravity, antigravity_log_account),
         (Kind::AntigravityIde, antigravity_log_account),
     ] {
         read_local_logs(
@@ -1081,7 +1081,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
                         Some(id) => Ok(serde_json::json!({"accountId": id})),
                         None => Err("Could not confirm the current Claude account.".into()),
                     },
-                    Kind::AntigravityCli | Kind::AntigravityDesktop | Kind::AntigravityIde => {
+                    Kind::AntigravityCli | Kind::Antigravity | Kind::AntigravityIde => {
                         antigravity::collect().await
                     }
                 }
@@ -1195,7 +1195,7 @@ fn ledger_snapshots(
     })
 }
 
-/// Rebuilds the burn ledgers for the enabled, signed-in Codex and Claude accounts.
+/// Rebuilds the burn ledgers for enabled providers with confirmed accounts.
 fn update_consistency(inner: &mut Inner, now: u64) {
     let mut ledgers = serde_json::Map::new();
     for (name, snapshot, provider) in ledger_snapshots(&inner.dashboard) {

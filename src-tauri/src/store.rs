@@ -298,45 +298,59 @@ impl Store {
         Ok(())
     }
 
-    /// Populates `dailyUsage`, `observedTokens`, `observedSince` and `lastTokenAt` from
-    /// `usage_events` and rolled-up `usage_daily` rows for an account (e.g. Antigravity).
+    /// Populates the observed usage summary from this account's current and rolled-up requests.
     pub fn attach_usage_history(&self, snapshot: &mut Value) -> Result<(), String> {
+        Self::fill_usage_history(&self.0, snapshot)
+    }
+
+    fn fill_usage_history(db: &Connection, snapshot: &mut Value) -> Result<(), String> {
         let account = snapshot["accountId"]
             .as_str()
             .ok_or("Missing usage history account.")?;
         let error = |_| "Cannot read local usage history.".to_string();
-        let retained = "SELECT day, SUM(input + output + cache_read + cache_write) AS tokens FROM usage_daily WHERE account=?1 AND day NOT IN (SELECT date(occurred_at,'unixepoch') FROM usage_events WHERE account=?1) GROUP BY day";
-        let (since, last): (Option<i64>, Option<i64>) = self
-            .0
-            .query_row(
-                &format!(
-                    "SELECT (SELECT MIN(start) FROM (SELECT MIN(occurred_at) AS start FROM usage_events WHERE account=?1 UNION ALL SELECT CAST(strftime('%s',day) AS INTEGER) FROM ({retained}))), (SELECT MAX(occurred_at) FROM usage_events WHERE account=?1)"
-                ),
-                [account],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(error)?;
-        let mut query = self
-            .0
-            .prepare(&format!(
-                "SELECT date(occurred_at,'unixepoch'), SUM(input + output + cache_read + cache_write) FROM usage_events WHERE account=?1 GROUP BY 1 UNION ALL {retained} ORDER BY 1"
-            ))
-            .map_err(error)?;
-        let days: Vec<Value> = query
+        let mut query = db.prepare(
+            "WITH daily(day,tokens,requests,first_at,last_at) AS (
+                SELECT date(occurred_at,'unixepoch'), SUM(input + output + cache_read + cache_write),
+                    COUNT(*), MIN(occurred_at), MAX(occurred_at)
+                FROM usage_events WHERE account=?1 AND NOT EXISTS (
+                    SELECT 1 FROM pruned_days WHERE ledger='usage' AND account=?1
+                    AND day=date(occurred_at,'unixepoch') AND keys_known=0)
+                GROUP BY 1
+                UNION ALL
+                SELECT day, SUM(input + output + cache_read + cache_write), SUM(requests), unixepoch(day), NULL
+                FROM usage_daily WHERE account=?1 GROUP BY day
+            ) SELECT day, SUM(tokens), SUM(requests), MIN(first_at), MAX(last_at)
+            FROM daily GROUP BY day ORDER BY day"
+        ).map_err(error)?;
+        let rows = query
             .query_map([account], |row| {
-                Ok(json!({"date":row.get::<_,String>(0)?,"tokens":row.get::<_,i64>(1)?}))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
             })
-            .map_err(error)?
-            .collect::<Result<_, _>>()
             .map_err(error)?;
-        let total = (!days.is_empty())
-            .then(|| {
-                days.iter()
-                    .try_fold(0_i64, |sum, day| sum.checked_add(day["tokens"].as_i64()?))
-            })
-            .flatten();
+        let mut days = Vec::new();
+        let mut total = Some(0_i64);
+        let mut requests = 0_i64;
+        let mut since = None;
+        let mut last = None;
+        for row in rows {
+            let (date, tokens, count, first_at, last_at) = row.map_err(error)?;
+            days.push(json!({"date":date,"tokens":tokens}));
+            total = total.and_then(|sum| sum.checked_add(tokens));
+            requests = requests
+                .checked_add(count)
+                .ok_or("Local request count is too large.")?;
+            since = since.or(first_at);
+            last = last_at.or(last);
+        }
+        snapshot["observedTokens"] = json!(total.filter(|_| !days.is_empty()));
         snapshot["dailyUsage"] = json!(days);
-        snapshot["observedTokens"] = json!(total);
+        snapshot["observedRequests"] = json!(requests);
         snapshot["observedSince"] = json!(since);
         snapshot["lastTokenAt"] = json!(last);
         Ok(())
@@ -585,8 +599,16 @@ impl Store {
             .0
             .transaction()
             .map_err(|_| "Cannot begin saving usage history.")?;
+        let antigravity = snapshot["provider"] == "antigravity";
+        let latest = if antigravity {
+            let mut snapshot = snapshot.clone();
+            Self::fill_usage_history(&transaction, &mut snapshot)?;
+            snapshot.to_string()
+        } else {
+            snapshot.to_string()
+        };
         transaction.execute("INSERT INTO latest VALUES (?1,?2,?3) ON CONFLICT(account) DO UPDATE SET observed_at=excluded.observed_at,snapshot=excluded.snapshot",
-            params![account, time, snapshot.to_string()]).map_err(|_| "Cannot save latest account snapshot.")?;
+            params![account, time, latest]).map_err(|_| "Cannot save latest account snapshot.")?;
         transaction
             .execute(
                 "INSERT OR IGNORE INTO observations VALUES (?1,?2,?3)",
@@ -602,7 +624,7 @@ impl Store {
                 )
                 .map_err(|_| "Cannot save allowance reading.")?;
         }
-        if let Some(days) = snapshot["dailyUsage"].as_array() {
+        if let Some(days) = snapshot["dailyUsage"].as_array().filter(|_| !antigravity) {
             let claude = snapshot["provider"] == "claude";
             for day in days {
                 let date = day["date"]
@@ -702,9 +724,31 @@ impl Store {
             transaction.execute("INSERT INTO log_cursors VALUES (?1,?2,?3,?4) ON CONFLICT(provider,path) DO UPDATE SET offset=excluded.offset,state=excluded.state",
                 params![provider, crate::local_logs::cursor_key(path), cursor.offset as i64, state]).map_err(|_| "Cannot save local log positions.")?;
         }
+        if !scan.requests.is_empty() && crate::local_logs::Kind::is_antigravity_source(provider) {
+            Self::refresh_antigravity_usage(&transaction, account)?;
+        }
         transaction
             .commit()
             .map_err(|_| "Cannot finish saving local session usage.".into())
+    }
+
+    fn refresh_antigravity_usage(db: &Connection, account: &str) -> Result<(), String> {
+        let saved: Option<String> = db.query_row(
+            "SELECT snapshot FROM latest WHERE account=?1 AND json_extract(snapshot,'$.provider')='antigravity'",
+            [account], |row| row.get(0),
+        ).optional().map_err(|_| "Cannot read saved Antigravity snapshot.")?;
+        if let Some(saved) = saved {
+            let mut snapshot = serde_json::from_str(&saved)
+                .map_err(|_| "Saved Antigravity snapshot is invalid.")?;
+            Self::fill_usage_history(db, &mut snapshot)?;
+            // A local request does not change the time or values of the quota observation.
+            db.execute(
+                "UPDATE latest SET snapshot=?2 WHERE account=?1",
+                params![account, snapshot.to_string()],
+            )
+            .map_err(|_| "Cannot save Antigravity usage summary.")?;
+        }
+        Ok(())
     }
 
     /// Rolling request totals for the enabled providers and their current accounts.
@@ -1413,12 +1457,15 @@ pub fn insert_usage(
     occurred_at: i64,
     request: &crate::usage::Request,
 ) -> Result<(), String> {
-    let project = match source {
-        "claude_transcript" | "codex_rollout" => request
+    let project = if matches!(source, "claude_transcript" | "codex_rollout")
+        || crate::local_logs::Kind::is_antigravity_source(source)
+    {
+        request
             .project
             .as_deref()
-            .and_then(crate::usage::project_label),
-        _ => None,
+            .and_then(crate::usage::project_label)
+    } else {
+        None
     };
     let written = db.execute(
         "INSERT INTO usage_events (account,source,key,occurred_at,surface,model,effort,speed,query_source,agent,input,output,cache_read,cache_write,reasoning,cost_micros,project)
@@ -1489,6 +1536,130 @@ mod tests {
         assert_eq!(row["underuseHint"], false);
         assert_eq!(row["projectedRemainingPercent"], 48.);
         assert_eq!(store.observation_count("fixture").unwrap(), 1);
+    }
+
+    #[test]
+    fn antigravity_usage_is_persisted_with_quota_and_local_breakdowns() {
+        use crate::local_logs::{scan, Kind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("usage.sqlite");
+        let brain = directory.path().join("brain");
+        let transcript = brain.join("session/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let records = [
+            json!({"type":"USER_INPUT","created_at":"2026-11-24T19:59:20Z","content":"secret-prompt"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"2026-11-24T19:59:22Z",
+                "model":"gemini-3-pro","cwd":"/home/test-user/secret-parent/engine",
+                "usage":{"input":100,"output":20,"cache_read":50,"cache_write":10},
+                "response":"secret-response","thinking":"secret-thinking","tool_output":"secret-tool","files":"secret-file"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-24T19:59:23Z"}),
+        ];
+        let contents: String = records.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(&transcript, contents).unwrap();
+
+        let now = 1_795_550_400;
+        let snapshot = crate::antigravity::normalize(
+            json!({"email":"fixture@example.com",
+            "quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_in_seconds":120}}}),
+            now,
+        )
+        .unwrap();
+        let account = "antigravity:fixture@example.com";
+        let mut store = Store::open(&database).unwrap();
+        store.save(&snapshot).unwrap();
+        let source = Kind::Antigravity.source();
+        let found = scan(
+            Kind::Antigravity,
+            &brain,
+            &store.log_cursors(source).unwrap(),
+            crate::collector::now(),
+        );
+        store.ingest_local_logs(source, account, found).unwrap();
+        drop(store);
+
+        let consumer =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let (observed, text): (i64, String) = consumer
+            .query_row(
+                "SELECT observed_at,snapshot FROM latest ORDER BY observed_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let latest: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(observed as u64, now);
+        assert_eq!(latest["observedAt"], now);
+        assert_eq!(latest["provider"], "antigravity");
+        assert_eq!(latest["accountId"], account);
+        assert_eq!(latest["windows"][0]["label"], "Gemini");
+        assert_eq!(latest["windows"][0]["remainingPercent"], 75.);
+        assert_eq!(latest["windows"][0]["resetsAt"], now + 120);
+        assert_eq!(
+            latest["dailyUsage"],
+            json!([{"date":"2026-11-24","tokens":180}])
+        );
+        assert_eq!(latest["observedTokens"], 180);
+        assert_eq!(latest["observedRequests"], 2);
+        assert_eq!(latest["lastTokenAt"], 1_795_550_363);
+        assert!(!text.contains("secret-") && !text.contains("engine"));
+        drop(consumer);
+
+        let mut store = Store::open(&database).unwrap();
+        assert!(scan(
+            Kind::Antigravity,
+            &brain,
+            &store.log_cursors(source).unwrap(),
+            crate::collector::now()
+        )
+        .requests
+        .is_empty());
+        let accounts = std::collections::BTreeMap::from([("antigravity", account)]);
+        let breakdowns = store.usage_breakdowns(&accounts, 1, now).unwrap();
+        assert_eq!(breakdowns["models"][0]["name"], "gemini-3-pro");
+        assert_eq!(breakdowns["models"][0]["providers"], json!(["antigravity"]));
+        assert_eq!(breakdowns["projects"][0]["name"], "engine");
+        assert_eq!(breakdowns["projects"][0]["totalTokens"], 180);
+        assert_eq!(breakdowns["projects"][1]["requests"], 1);
+        assert!(!breakdowns.to_string().contains("secret-"));
+        assert!(!store
+            .usage_list(account, &UsageFilter::default(), now, false)
+            .unwrap()
+            .to_string()
+            .contains("secret-"));
+        let mut refreshed = snapshot;
+        refreshed["observedAt"] = json!(now + 300);
+        store.save(&refreshed).unwrap();
+        let refreshed = store.latest("antigravity").unwrap().unwrap();
+        assert_eq!(refreshed["observedAt"], now + 300);
+        assert_eq!(refreshed["observedRequests"], 2);
+        assert_eq!(refreshed["dailyUsage"], latest["dailyUsage"]);
+
+        // A late append on an archived day adds to its retained usage.
+        use std::io::Write;
+        store.prune(now + 91 * DAY).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        let late = json!({"type":"PLANNER_RESPONSE","step_index":3,
+            "created_at":"2026-11-24T19:59:24Z","input_tokens":20});
+        writeln!(file, "{late}").unwrap();
+        let found = scan(
+            Kind::Antigravity,
+            &brain,
+            &store.log_cursors(source).unwrap(),
+            crate::collector::now(),
+        );
+        store.ingest_local_logs(source, account, found).unwrap();
+        let latest = store.latest("antigravity").unwrap().unwrap();
+        assert_eq!(latest["observedRequests"], 3);
+        assert_eq!(
+            latest["dailyUsage"],
+            json!([{"date":"2026-11-24","tokens":200}])
+        );
+        assert_eq!(latest["observedAt"], now + 300);
     }
 
     #[test]

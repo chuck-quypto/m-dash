@@ -72,6 +72,7 @@ interface AntigravitySnapshot {
   observedAt: number; plan: string | null; windows: Allowance[];
   credits: { id: string; label: string; balance: string | null; unlimited: boolean }[];
   source: string;
+  observedRequests?: number;
   observedTokens: number | null; observedSince: number | null; lastTokenAt: number | null;
   dailyUsage: { date: string; tokens: number }[];
 }
@@ -240,13 +241,19 @@ function antigravityCard() {
   const stale = snapshot && (state.antigravityError != null || Date.now() / 1000 - snapshot.observedAt > 360);
   const windows = snapshot?.windows ?? [];
   const credits = snapshot?.credits ?? [];
+  const requests = snapshot?.observedRequests ?? 0;
+  const tokens = snapshot?.observedTokens ?? 0;
+  const localUsage = [
+    requests ? `<strong>${metric(requests, true)}</strong> local request${requests === 1 ? '' : 's'}` : '',
+    tokens ? `<strong>${metric(tokens, true)}</strong> observed tokens` : '',
+  ].filter(Boolean).join(' · ');
   return `<article class="provider muted-card"><div class="provider-heading"><h3>Antigravity</h3><span>${escape(snapshot?.plan ?? 'Google AI CLI')}</span></div>
     ${windows.length ? `<div class="grok-metrics">${windows.map(window => { const alert = alertParts('Antigravity', window.id, window.remainingPercent, window.resetsAt, window.blocked === true, !!stale); return `<div><span class="resource-label">${escape(windowName(window))}</span><p class="unavailable">${metric(window.remainingPercent)}% left${alert.mark}</p><p class="support">Resets ${dateTime(window.resetsAt)}</p>${window.blocked ? '<p class="warning-text">Disabled or restricted</p>' : ''}${alert.left}${alert.line}</div>`; }).join('')}</div>` : '<p class="unavailable">Not connected</p>'}
     ${credits.length ? `<div class="grok-metrics">${credits.map(credit => `<div><span class="resource-label">${escape(credit.label)}</span><p class="unavailable">${credit.unlimited ? 'Unlimited' : credit.balance == null ? 'Unavailable' : metric(Number(credit.balance))}</p></div>`).join('')}</div>` : ''}
     ${snapshot ? `<p class="connection-state ${stale ? 'warning-text' : ''}">${stale ? 'Last known quota' : escape(snapshot.source || 'Antigravity CLI')} · ${age(snapshot.observedAt)}</p>` : '<p class="support">Reads your signed-in agy CLI quota without sending prompts. Run agy once to sign in, then refresh.</p>'}
-    ${snapshot?.observedTokens != null ? `<p class="support"><strong>${metric(snapshot.observedTokens, true)}</strong> local tokens observed since ${dateTime(snapshot.observedSince)}.</p>` : ''}
-    ${snapshot?.lastTokenAt != null ? `<p class="connection-state">Last token event · ${age(snapshot.lastTokenAt)}</p>` : ''}
-    <p class="support">${state.settings.localLogs ? 'Local transcripts across Antigravity CLI, App, and IDE supply per-request token history.' : 'Turn on Local session logs in Settings to include per-request token burn from Antigravity CLI, App, and IDE.'}</p>
+    ${localUsage ? `<p class="support">${localUsage} since ${dateTime(snapshot?.observedSince ?? null)}.</p>` : ''}
+    ${snapshot?.lastTokenAt != null ? `<p class="connection-state">Last local request · ${age(snapshot.lastTokenAt)}</p>` : ''}
+    ${state.settings.localLogs ? '' : '<p class="support">Turn on Local session logs in Settings to record Antigravity CLI, App, and IDE requests.</p>'}
     ${state.antigravityError ? `<p class="warning-text" role="status">${escape(state.antigravityError)}</p>` : ''}</article>`;
 }
 function grokCard() {
@@ -301,7 +308,7 @@ function history() {
   if (!sources.length) return '<section class="panel"><h2>Daily token history</h2><p class="empty">No enabled provider supplies token history. Saved history is kept when you turn an account off.</p><button class="text-button" data-page="connections">Choose providers in Settings →</button></section>';
   if (!sources.includes(historyProvider)) historyProvider = sources[0];
   const snapshot = historyProvider === 'codex' ? state.snapshot : historyProvider === 'claude' ? state.claude : historyProvider === 'antigravity' ? state.antigravity : state.openrouter;
-  const description = historyProvider === 'codex' ? 'Provider-reported account day buckets, retained across refreshes. Provider day labels are preserved; the newest day can be incomplete or delayed.' : historyProvider === 'claude' ? 'Local Claude Code tokens collected while this dashboard was running, grouped by UTC day. Includes input, output, cache reads and cache creation. This is observed history, not account lifetime usage.' : historyProvider === 'antigravity' ? 'Local Antigravity tokens read from CLI, App, and IDE session transcripts on this device, grouped by UTC day. Includes fresh input, output, and cache reads. Enable Local session logs in Settings to collect them.' : 'Account token reports for completed UTC days. Today is unavailable. Imports update the previous 30 days and retain older days. Input plus output; cache and reasoning subsets are not counted again. Replacing the management key starts separate history.';
+  const description = historyProvider === 'codex' ? 'Provider-reported account day buckets, retained across refreshes. Provider day labels are preserved; the newest day can be incomplete or delayed.' : historyProvider === 'claude' ? 'Local Claude Code tokens collected while this dashboard was running, grouped by UTC day. Includes input, output, cache reads and cache creation. This is observed history, not account lifetime usage.' : historyProvider === 'antigravity' ? 'Token counts reported in Antigravity CLI, App, and IDE transcripts, grouped by UTC day. Includes input, output, cache reads, and cache writes when reported. Enable Local session logs in Settings to collect them.' : 'Account token reports for completed UTC days. Today is unavailable. Imports update the previous 30 days and retain older days. Input plus output; cache and reasoning subsets are not counted again. Replacing the management key starts separate history.';
   return `<section class="panel"><div class="section-heading"><h2>Daily token history</h2><select id="history-provider" aria-label="Token history source">${sources.map(value => `<option value="${value}" ${historyProvider === value ? 'selected' : ''}>${providerNames[value]}${value === 'claude' || value === 'antigravity' ? ' · local observed' : value === 'openrouter' ? ' · imported' : ' account'}</option>`).join('')}</select></div><p class="support">${description}</p>${snapshot?.dailyUsage.length ? `<table><caption class="sr-only">${escape(historyProvider)} daily token totals</caption><thead><tr><th scope="col">${historyProvider === 'codex' ? 'Provider day' : 'UTC day'}</th><th scope="col" class="numeric">Tokens</th></tr></thead><tbody>${[...snapshot.dailyUsage].reverse().map(day => `<tr><td>${escape(day.date)}</td><td class="numeric">${metric(day.tokens)}</td></tr>`).join('')}</tbody></table>` : '<p class="empty">No daily history has been reported.</p>'}</section>`;
 }
 type Threshold = keyof AlertThresholds | 'underuseThresholdPercent';
@@ -333,7 +340,7 @@ function connections() {
       </div>
       <label class="setting-choice"><input id="show-underuse" type="checkbox" ${draft.showUnderuseHints ? 'checked' : ''}><span>Show pacing hints for allowances and dated credit balances</span></label>
     </fieldset>
-    <fieldset ${setupBusy ? 'disabled' : ''}><legend>Local session logs</legend><label class="setting-choice"><input id="local-logs" type="checkbox" ${draft.localLogs ? 'checked' : ''}><span><strong>Read Codex, Claude Code, and Antigravity session logs on this computer</strong><small>Adds per-request token counts by model and type, including sessions run while m-dash was closed, so allowance use can be compared with tokens. Codex and Claude requests can also show the project folder name. Project names stay on this device.</small></span></label></fieldset>
+    <fieldset ${setupBusy ? 'disabled' : ''}><legend>Local session logs</legend><label class="setting-choice"><input id="local-logs" type="checkbox" ${draft.localLogs ? 'checked' : ''}><span><strong>Read Codex, Claude Code, and Antigravity session logs on this computer</strong><small>Records requests, reported token counts, and available model and project folder names, including sessions run while m-dash was closed. Project names stay on this device.</small></span></label></fieldset>
     <div class="settings-actions"><button id="save-settings" class="refresh" type="submit" ${setupBusy ? 'disabled' : ''}>${setupBusy ? 'Saving…' : state.needsSetup ? 'Save and continue' : 'Save settings'}</button><button id="discard-settings" class="text-button" type="button" ${setupBusy ? 'disabled' : ''}>Revert changes</button><span class="support">Changes apply after saving.</span></div>${noticeLine('preferences')}</form></section>
     ${usageRelayPanel()}
     <section class="panel settings-panel"><h2>Mobile companion</h2><p>Opt-in encrypted sharing with Android. Credentials and pings stay here.</p><button id="mobile-sync" class="refresh">Set up mobile sync</button></section>

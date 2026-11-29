@@ -39,7 +39,7 @@ const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 const usd = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 0 });
-const surfaceNames: Record<string, string> = { cli: 'Terminal', desktop: 'Desktop app', cloud: 'Cloud session', codex: 'Codex CLI', 'agy-cli': 'Antigravity CLI', 'agy-desktop': 'Antigravity App', 'agy-ide': 'Antigravity IDE' };
+const surfaceNames: Record<string, string> = { cli: 'Terminal', desktop: 'Desktop app', cloud: 'Cloud session', codex: 'Codex CLI', antigravity: 'Antigravity', 'agy-cli': 'Antigravity CLI', 'agy-desktop': 'Antigravity App', 'agy-ide': 'Antigravity IDE' };
 const ledgerProviderNames: Record<LedgerProvider, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 // Rows shared by your other computers arrive as "other:<surface>", or "other:<surface>@<name>" once that computer has announced its name.
 export function surfaceName(surface: string) {

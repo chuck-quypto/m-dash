@@ -199,6 +199,7 @@ pub fn normalize(payload: Value, now: u64) -> Result<Value, String> {
         "windows": windows,
         "credits": credits,
         "dailyUsage": [],
+        "observedRequests": 0,
         "observedTokens": Value::Null,
         "observedSince": Value::Null,
         "lastTokenAt": Value::Null,

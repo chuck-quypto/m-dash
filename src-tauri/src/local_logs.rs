@@ -1,4 +1,4 @@
-//! Optional reader for the session logs that Codex and Claude Code keep on this computer.
+//! Optional reader for local Codex, Claude Code, and Antigravity session logs.
 //! It extracts only per-request accounting fields and Codex allowance snapshots; message,
 //! tool and file content is never retained. Files are read incrementally from a saved byte
 //! offset. Codex recovers its session identifier from the log when resuming.
@@ -25,7 +25,7 @@ pub enum Kind {
     Codex,
     Claude,
     AntigravityCli,
-    AntigravityDesktop,
+    Antigravity,
     AntigravityIde,
 }
 
@@ -35,9 +35,19 @@ impl Kind {
             Self::Codex => "codex_rollout",
             Self::Claude => "claude_transcript",
             Self::AntigravityCli => "antigravity_cli_transcript",
-            Self::AntigravityDesktop => "antigravity_desktop_transcript",
+            Self::Antigravity => "antigravity_desktop_transcript",
             Self::AntigravityIde => "antigravity_ide_transcript",
         }
+    }
+
+    pub(crate) fn is_antigravity_source(source: &str) -> bool {
+        [
+            Self::Antigravity,
+            Self::AntigravityCli,
+            Self::AntigravityIde,
+        ]
+        .into_iter()
+        .any(|kind| kind.source() == source)
     }
 }
 
@@ -163,10 +173,21 @@ fn project_from_slug(slug: &str, home: Option<&str>) -> Option<String> {
     found
 }
 
-/// The log directory for a provider, honouring the CLIs' own overrides.
+fn home() -> Option<std::ffi::OsString> {
+    let variables = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    variables
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+}
+
+/// The log directory for a provider, honouring the supported overrides.
 pub fn root(kind: Kind) -> Option<PathBuf> {
-    let home =
-        || std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home = || home().map(PathBuf::from);
     match kind {
         Kind::Codex => std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -177,8 +198,45 @@ pub fn root(kind: Kind) -> Option<PathBuf> {
             .or_else(|| home().map(|home| home.join(".claude")))
             .map(|base| base.join("projects")),
         Kind::AntigravityCli => home().map(|home| home.join(".gemini/antigravity-cli/brain")),
-        Kind::AntigravityDesktop => home().map(|home| home.join(".gemini/antigravity/brain")),
+        Kind::Antigravity => std::env::var_os("ANTIGRAVITY_BRAIN_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home().map(|home| home.join(".gemini/antigravity/brain"))),
         Kind::AntigravityIde => home().map(|home| home.join(".gemini/antigravity-ide/brain")),
+    }
+}
+
+fn recent_file(metadata: &std::fs::Metadata, now: u64) -> bool {
+    metadata.is_file()
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|at| at.as_secs() >= now.saturating_sub(HORIZON))
+}
+
+fn antigravity_files(root: &Path, now: u64, found: &mut Vec<PathBuf>) {
+    let is_directory = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !is_directory(root) {
+        return;
+    }
+    let Ok(entries) = root.read_dir() else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let generated = entry.path().join(".system_generated");
+        let logs = generated.join("logs");
+        if !is_directory(&generated) || !is_directory(&logs) {
+            continue;
+        }
+        let path = logs.join("transcript.jsonl");
+        if path
+            .symlink_metadata()
+            .is_ok_and(|meta| recent_file(&meta, now))
+        {
+            found.push(path);
+        }
     }
 }
 
@@ -193,16 +251,11 @@ fn files(directory: &Path, depth: u8, now: u64, found: &mut Vec<PathBuf>) {
         let path = entry.path();
         if kind.is_dir() && depth > 0 {
             files(&path, depth - 1, now, found);
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-            let recent = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                .is_some_and(|at| at.as_secs() + HORIZON >= now);
-            if recent {
-                found.push(path);
-            }
+        } else if kind.is_file()
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && entry.metadata().is_ok_and(|meta| recent_file(&meta, now))
+        {
+            found.push(path);
         }
     }
 }
@@ -215,9 +268,14 @@ pub fn scan(
     now: u64,
 ) -> Scan {
     let mut paths = Vec::new();
-    files(root, 6, now, &mut paths);
+    match kind {
+        Kind::Codex | Kind::Claude => files(root, 6, now, &mut paths),
+        Kind::Antigravity | Kind::AntigravityCli | Kind::AntigravityIde => {
+            antigravity_files(root, now, &mut paths)
+        }
+    }
     paths.sort();
-    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok();
+    let home = home().and_then(|path| path.into_string().ok());
     let home = home.as_deref();
     let mut result = Scan::default();
     let mut budget = BUDGET;
@@ -234,6 +292,9 @@ pub fn scan(
         let Ok(metadata) = file.metadata() else {
             continue;
         };
+        if !recent_file(&metadata, now) {
+            continue;
+        }
         let length = metadata.len();
         let partial_end = cursor.state["partial_end"].as_u64();
         if length < cursor.offset || partial_end.is_some_and(|end| length < end) {
@@ -286,11 +347,9 @@ pub fn scan(
                 match kind {
                     Kind::Codex => codex_line(&line, &mut cursor, &mut session, home, &mut result),
                     Kind::Claude => claude_line(&line, home, || slug_project.clone(), &mut result),
-                    Kind::AntigravityCli => antigravity_line(&line, &path, "agy-cli", &mut result),
-                    Kind::AntigravityDesktop => {
-                        antigravity_line(&line, &path, "agy-desktop", &mut result)
+                    Kind::Antigravity | Kind::AntigravityCli | Kind::AntigravityIde => {
+                        antigravity_line(&line, kind, &path, &name, position, home, &mut result)
                     }
-                    Kind::AntigravityIde => antigravity_line(&line, &path, "agy-ide", &mut result),
                 }
             }
             if complete || skipping {
@@ -599,21 +658,17 @@ fn claude_line(
     ));
 }
 
-fn antigravity_conversation_id(path: &Path) -> String {
-    // Expected: .../<conversation_id>/.system_generated/logs/transcript.jsonl
-    let parts: Vec<&str> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-    if let Some(pos) = parts.iter().rposition(|p| *p == ".system_generated") {
-        if pos > 0 && !parts[pos - 1].is_empty() {
-            return parts[pos - 1].to_owned();
-        }
-    }
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_owned()
+fn antigravity_timestamp(value: &Value) -> Option<i64> {
+    timestamp(value).or_else(|| {
+        let at = value.as_i64()?;
+        let seconds = if at >= 100_000_000_000 {
+            at / 1_000
+        } else {
+            at
+        };
+        (seconds >= 0 && time::OffsetDateTime::from_unix_timestamp(seconds).is_ok())
+            .then_some(seconds)
+    })
 }
 
 fn antigravity_effort(model: &str) -> Option<String> {
@@ -625,45 +680,115 @@ fn antigravity_effort(model: &str) -> Option<String> {
     None
 }
 
-fn antigravity_line(line: &[u8], path: &Path, surface: &str, result: &mut Scan) {
-    if !contains(line, b"\"PLANNER_RESPONSE\"") || !contains(line, b"\"input_tokens\"") {
-        return;
-    }
-    if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+fn antigravity_line(
+    line: &[u8],
+    kind: Kind,
+    path: &Path,
+    file_key: &str,
+    position: u64,
+    home: Option<&str>,
+    result: &mut Scan,
+) {
+    if !contains(line, b"\"PLANNER_RESPONSE\"") {
         return;
     }
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
-    if value["type"] != "PLANNER_RESPONSE" || value["status"] != "DONE" {
+    let planner = &value["PLANNER_RESPONSE"];
+    if value["type"] != "PLANNER_RESPONSE"
+        && !(value["type"].is_null() && planner.is_object() && value["USER_INPUT"].is_null())
+    {
         return;
     }
-    let (Some(at), Some(step)) = (
-        timestamp(&value["created_at"]),
-        value["step_index"].as_i64().filter(|n| *n >= 0),
-    ) else {
+    let records = [&value, planner];
+    if records
+        .iter()
+        .any(|record| !record["status"].is_null() && record["status"] != "DONE")
+    {
+        return;
+    }
+    let Some(at) = records.iter().find_map(|record| {
+        antigravity_timestamp(&record["created_at"])
+            .or_else(|| antigravity_timestamp(&record["timestamp"]))
+    }) else {
         return;
     };
-    let input = amount(&value["input_tokens"]);
-    let output = amount(&value["output_tokens"]);
-    let cache_read = amount(&value["cache_read_tokens"]);
-    if input + output + cache_read == 0 {
-        return;
-    }
-    let model = label(&value["model"]);
+    let model = records.iter().find_map(|record| {
+        label(&record["model"]).filter(|model| {
+            model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    });
+    let project = records.iter().find_map(|record| {
+        record["cwd"]
+            .as_str()
+            .and_then(|cwd| project_from_cwd(cwd, home))
+            .or_else(|| {
+                let project = record["project"].as_str()?;
+                project_from_cwd(project, home).or_else(|| {
+                    let leaf = crate::usage::project_label(project)?;
+                    project_from_cwd(&format!("/{leaf}"), home)
+                })
+            })
+    });
+    let count = |field: &str, short: &str| {
+        let token = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
+        records
+            .iter()
+            .find_map(|record| {
+                token(&record[field]).or_else(|| {
+                    ["usage", "token_usage"].into_iter().find_map(|container| {
+                        token(&record[container][field])
+                            .or_else(|| token(&record[container][short]))
+                    })
+                })
+            })
+            .map(i64::from)
+            .unwrap_or_default()
+    };
+    let step = records
+        .iter()
+        .find_map(|record| record["step_index"].as_u64());
+    let key = if let Some(step) = step {
+        // Keep existing keys for opaque conversation IDs so replaying a file cannot double count.
+        let conversation = path
+            .ancestors()
+            .nth(3)
+            .and_then(Path::file_name)
+            .and_then(|id| id.to_str())
+            .filter(|id| {
+                id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+            .unwrap_or(file_key);
+        format!("agy:{conversation}:{step}")
+    } else {
+        format!("agy:line:{file_key}:{position}:{at}")
+    };
+    let surface = match kind {
+        Kind::Antigravity => "antigravity",
+        Kind::AntigravityCli => "agy-cli",
+        Kind::AntigravityIde => "agy-ide",
+        _ => unreachable!(),
+    };
     let effort = model.as_deref().and_then(antigravity_effort);
-    let conversation = antigravity_conversation_id(path);
     result.requests.push((
-        format!("agy:{conversation}:{step}"),
+        key,
         at,
         Request {
             surface: surface.into(),
             model,
+            project,
             effort,
             query_source: Some("main".into()),
-            input,
-            output,
-            cache_read,
+            input: count("input_tokens", "input"),
+            output: count("output_tokens", "output"),
+            cache_read: count("cache_read_tokens", "cache_read"),
+            cache_write: count("cache_write_tokens", "cache_write"),
             ..Default::default()
         },
     ));
@@ -1016,6 +1141,113 @@ mod tests {
             (3, 7, 900, 60)
         );
         assert!(!format!("{:?}", found.requests).contains("private"));
+    }
+
+    #[test]
+    fn antigravity_desktop_resumes_after_appends_and_keeps_only_request_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("conversation/.system_generated/logs/transcript.jsonl");
+        let first = json!({"type":"PLANNER_RESPONSE","step_index":1,
+            "timestamp":"2026-11-24T19:59:22Z","cwd":"C:/Users/local-user/work/engine",
+            "PLANNER_RESPONSE":{"model":"gemini-3-pro","token_usage":{
+                "input_tokens":100,"output_tokens":20,"cache_read_tokens":50,"cache_write_tokens":10},
+                "response":"private response","thinking":"private thinking","tool_output":"private output"}});
+        write(
+            &path,
+            &[
+                json!({"type":"USER_INPUT","timestamp":"2026-11-24T19:59:21Z","content":"private prompt"}),
+                json!({"type":"PLANNER_RESPONSE","status":"ACTIVE","step_index":1,"created_at":"2026-11-24T19:59:21Z"}),
+                first.clone(),
+            ],
+        );
+        write(&directory.path().join("stray/transcript.jsonl"), &[first]);
+        std::fs::create_dir_all(
+            directory
+                .path()
+                .join("non-file/.system_generated/logs/transcript.jsonl"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let linked = directory.path().join("linked/.system_generated");
+            std::fs::create_dir(linked.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(path.ancestors().nth(2).unwrap(), linked).unwrap();
+        }
+        let modified = path
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(scan(
+            Kind::Antigravity,
+            directory.path(),
+            &HashMap::new(),
+            modified + HORIZON + 1
+        )
+        .cursors
+        .is_empty());
+        let now = crate::collector::now();
+        let inspect = |cursors: &HashMap<String, Cursor>| {
+            scan(Kind::Antigravity, directory.path(), cursors, now)
+        };
+        let initial = inspect(&HashMap::new());
+        assert_eq!(initial.requests.len(), 1);
+        assert_eq!(
+            initial.requests[0],
+            (
+                "agy:conversation:1".into(),
+                1_795_550_362,
+                Request {
+                    surface: "antigravity".into(),
+                    model: Some("gemini-3-pro".into()),
+                    project: Some("engine".into()),
+                    query_source: Some("main".into()),
+                    input: 100,
+                    output: 20,
+                    cache_read: 50,
+                    cache_write: 10,
+                    ..Default::default()
+                }
+            )
+        );
+        assert_eq!(initial.cursors.len(), 1);
+        assert_eq!(initial.cursors[0].1.offset, path.metadata().unwrap().len());
+        assert!(!format!("{initial:?}").contains("private"));
+
+        let saved = initial.cursors.into_iter().collect();
+        let request_only = json!({"timestamp":1_795_550_370_000_i64,
+            "PLANNER_RESPONSE":{"tool_output":{"cwd":"/private/wrong-project","input_tokens":60}}});
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write!(file, "{request_only}").unwrap();
+        let fragment = inspect(&saved);
+        assert!(fragment.requests.is_empty());
+        assert_eq!(
+            fragment.cursors[0].1.offset,
+            saved.values().next().unwrap().offset
+        );
+        writeln!(file).unwrap();
+        let resumed = inspect(&fragment.cursors.into_iter().collect());
+        assert_eq!(resumed.requests.len(), 1);
+        assert_eq!(resumed.requests[0].1, 1_795_550_370);
+        assert_eq!(
+            resumed.requests[0].2,
+            Request {
+                surface: "antigravity".into(),
+                query_source: Some("main".into()),
+                ..Default::default()
+            }
+        );
+        assert!(inspect(&resumed.cursors.into_iter().collect())
+            .requests
+            .is_empty());
     }
 
     #[test]
