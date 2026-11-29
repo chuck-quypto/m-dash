@@ -70,7 +70,7 @@ fn initialize_usage_events(db: &mut Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS usage_events (upload_seq INTEGER PRIMARY KEY AUTOINCREMENT,
             account TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL, occurred_at INTEGER NOT NULL,
             surface TEXT NOT NULL, model TEXT, effort TEXT, speed TEXT, query_source TEXT, agent TEXT, input INTEGER NOT NULL, output INTEGER NOT NULL,
-            cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, reasoning INTEGER, cost_micros INTEGER, origin TEXT, UNIQUE(account,key));",
+            cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, reasoning INTEGER, cost_micros INTEGER, origin TEXT, project TEXT, UNIQUE(account,key));",
     )?;
     if legacy {
         let origin = if has_origin { "origin" } else { "NULL" };
@@ -90,10 +90,65 @@ fn initialize_usage_events(db: &mut Connection) -> rusqlite::Result<()> {
             ),0)) WHERE name='usage_events';"
         ))?;
     }
+    let has_project: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_events') WHERE name='project')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_project {
+        transaction.execute_batch("ALTER TABLE usage_events ADD COLUMN project TEXT;")?;
+    }
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS usage_events_time ON usage_events(account,occurred_at);",
     )?;
     transaction.commit()
+}
+
+fn migrate_log_cursor_paths(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut query = tx.prepare(
+        "SELECT provider,path,offset,state FROM log_cursors
+        WHERE path NOT GLOB 'sha256:*' OR length(path)!=71 OR substr(path,8) GLOB '*[^0-9a-f]*'
+        ORDER BY path=lower(path) DESC, offset DESC",
+    )?;
+    let legacy = query
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    if legacy.is_empty() {
+        return tx.commit();
+    }
+    // SQLite normally leaves deleted keys in unused table and index bytes.
+    let previous_mode: i64 = tx.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+    tx.pragma_update(None, "secure_delete", true)?;
+    for (provider, path, offset, state) in legacy {
+        let key = crate::local_logs::cursor_key(&path);
+        let state = crate::local_logs::cursor_state(
+            &provider,
+            &serde_json::from_str(&state).unwrap_or(Value::Null),
+            offset.max(0) as u64,
+        )
+        .to_string();
+        // Prefer the canonical Windows spelling, then the furthest legacy offset.
+        tx.execute(
+            "INSERT OR IGNORE INTO log_cursors VALUES (?1,?2,?3,?4)",
+            params![provider, key, offset, state],
+        )?;
+        tx.execute(
+            "DELETE FROM log_cursors WHERE provider=?1 AND path=?2",
+            params![provider, path],
+        )?;
+    }
+    tx.pragma_update(None, "secure_delete", previous_mode)?;
+    tx.commit()?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
 }
 
 impl Store {
@@ -181,6 +236,15 @@ impl Store {
         self.save_claude_snapshot()
     }
     pub fn forecasts(&self, snapshot: &Value, now: u64) -> Result<Vec<Value>, String> {
+        self.forecasts_with_settings(snapshot, now, &self.settings()?.unwrap_or_default())
+    }
+
+    pub fn forecasts_with_settings(
+        &self,
+        snapshot: &Value,
+        now: u64,
+        settings: &crate::settings::Settings,
+    ) -> Result<Vec<Value>, String> {
         let account = snapshot["accountId"]
             .as_str()
             .ok_or("Missing forecast account.")?;
@@ -200,7 +264,12 @@ impl Store {
             value["observedAt"] = json!(at);
             observations.push(value);
         }
-        Ok(crate::forecast::estimate(snapshot, &observations, now))
+        Ok(crate::forecast::estimate_with_settings(
+            snapshot,
+            &observations,
+            now,
+            settings,
+        ))
     }
     pub fn attach_history(&self, snapshot: &mut Value) -> Result<(), String> {
         let account = snapshot["accountId"]
@@ -489,6 +558,7 @@ impl Store {
                 PRIMARY KEY(account,at,kind,source));")
             .map_err(|_| "Cannot initialize local usage history.")?;
         initialize_usage_events(&mut db).map_err(|_| "Cannot initialize local usage history.")?;
+        migrate_log_cursor_paths(&mut db).map_err(|_| "Cannot migrate local log positions.")?;
         migrate_pruned_days(&mut db).map_err(|_| "Cannot initialize retained daily usage.")?;
         // Plans seen before plan changes were recorded: the last 30 days of Codex observations.
         db.execute("INSERT OR IGNORE INTO ledger_marks SELECT account,observed_at,'plan','auto',plan FROM
@@ -510,7 +580,7 @@ impl Store {
             .ok_or("Snapshot is missing its observation time.")?;
         let resources = json!({"windows":snapshot["windows"],"credits":snapshot["credits"],"availableResets":snapshot["availableResets"],
             "prepaidCents":snapshot["prepaidCents"],"remainingPercent":snapshot["remainingPercent"],"periodEnd":snapshot["periodEnd"],
-            "plan":snapshot["plan"],"totalCreditsUsd":snapshot["totalCreditsUsd"],"totalUsageUsd":snapshot["totalUsageUsd"],"balanceUsd":snapshot["balanceUsd"]});
+            "resetsAt":snapshot["resetsAt"],"plan":snapshot["plan"],"totalCreditsUsd":snapshot["totalCreditsUsd"],"totalUsageUsd":snapshot["totalUsageUsd"],"balanceUsd":snapshot["balanceUsd"]});
         let transaction = self
             .0
             .transaction()
@@ -589,14 +659,15 @@ impl Store {
         let mut cursors = std::collections::HashMap::new();
         for (path, saved_offset, text) in rows {
             let offset = saved_offset.max(0) as u64;
-            let mut state = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if provider == "codex_rollout" {
-                state = crate::local_logs::codex_cursor_state(&state, offset);
-                let clean = state.to_string();
-                if clean != text {
-                    self.0.execute("UPDATE log_cursors SET state=?1 WHERE provider=?2 AND path=?3 AND offset=?4 AND state=?5",
-                        params![clean, provider, path, saved_offset, text]).map_err(|_| "Cannot normalize local log positions.")?;
-                }
+            let state = crate::local_logs::cursor_state(
+                provider,
+                &serde_json::from_str(&text).unwrap_or(Value::Null),
+                offset,
+            );
+            let clean = state.to_string();
+            if clean != text {
+                self.0.execute("UPDATE log_cursors SET state=?1 WHERE provider=?2 AND path=?3 AND offset=?4 AND state=?5",
+                    params![clean, provider, path, saved_offset, text]).map_err(|_| "Cannot normalize local log positions.")?;
             }
             cursors.insert(path, crate::local_logs::Cursor { offset, state });
         }
@@ -626,17 +697,37 @@ impl Store {
                 .map_err(|_| "Cannot save allowance reading.")?;
         }
         for (path, cursor) in &scan.cursors {
-            let state = if provider == "codex_rollout" {
-                crate::local_logs::codex_cursor_state(&cursor.state, cursor.offset).to_string()
-            } else {
-                cursor.state.to_string()
-            };
+            let state =
+                crate::local_logs::cursor_state(provider, &cursor.state, cursor.offset).to_string();
             transaction.execute("INSERT INTO log_cursors VALUES (?1,?2,?3,?4) ON CONFLICT(provider,path) DO UPDATE SET offset=excluded.offset,state=excluded.state",
-                params![provider, path, cursor.offset as i64, state]).map_err(|_| "Cannot save local log positions.")?;
+                params![provider, crate::local_logs::cursor_key(path), cursor.offset as i64, state]).map_err(|_| "Cannot save local log positions.")?;
         }
         transaction
             .commit()
             .map_err(|_| "Cannot finish saving local session usage.".into())
+    }
+
+    /// Rolling request totals for the enabled providers and their current accounts.
+    pub fn usage_breakdowns(
+        &self,
+        accounts: &std::collections::BTreeMap<&str, &str>,
+        days: u64,
+        now: u64,
+    ) -> Result<Value, String> {
+        if !matches!(days, 1 | 7 | 30) {
+            return Err("Choose a breakdown range of 24 hours, 7 days or 30 days.".into());
+        }
+        let accounts = json!(accounts).to_string();
+        let since = now.saturating_sub(days * DAY);
+        let now = i64::try_from(now).map_err(|_| "Invalid breakdown time.")?;
+        let error = |_| "Cannot read usage breakdowns.".to_string();
+        let tx = self.0.unchecked_transaction().map_err(error)?;
+        let rows = |by_model| {
+            crate::burn::breakdown_rows(&tx, &accounts, since as i64, now, by_model).map_err(error)
+        };
+        let result = json!({"models": rows(true)?, "projects": rows(false)?});
+        tx.commit().map_err(error)?;
+        Ok(result)
     }
 
     /// The burn ledger for one account over the last `days`, for the windows it reports now.
@@ -1111,6 +1202,7 @@ impl Store {
                     row.get::<_, i64>(3)?,
                     crate::usage::Request {
                         surface: row.get(4)?,
+                        project: None,
                         model: row.get(5)?,
                         effort: row.get(6)?,
                         speed: row.get(7)?,
@@ -1321,9 +1413,16 @@ pub fn insert_usage(
     occurred_at: i64,
     request: &crate::usage::Request,
 ) -> Result<(), String> {
-    db.execute(
-        "INSERT INTO usage_events (account,source,key,occurred_at,surface,model,effort,speed,query_source,agent,input,output,cache_read,cache_write,reasoning,cost_micros)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16
+    let project = match source {
+        "claude_transcript" | "codex_rollout" => request
+            .project
+            .as_deref()
+            .and_then(crate::usage::project_label),
+        _ => None,
+    };
+    let written = db.execute(
+        "INSERT INTO usage_events (account,source,key,occurred_at,surface,model,effort,speed,query_source,agent,input,output,cache_read,cache_write,reasoning,cost_micros,project)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?18
         WHERE NOT EXISTS (SELECT 1 FROM pruned_keys WHERE digest=?17)
           AND NOT EXISTS (SELECT 1 FROM pruned_days WHERE ledger='usage' AND account=?1 AND day=date(?4,'unixepoch') AND keys_known=0)
         ON CONFLICT(account,key) DO UPDATE SET source=excluded.source,occurred_at=excluded.occurred_at,surface=excluded.surface,
@@ -1348,16 +1447,157 @@ pub fn insert_usage(
             request.cache_write,
             request.reasoning,
             request.cost_micros,
-            pruned_key("usage", account, key)
+            pruned_key("usage", account, key),
+            project,
         ],
     )
     .map_err(|_| "Cannot save usage event.")?;
+    // The local transcript can arrive after higher-fidelity telemetry for the same request.
+    if let Some(project) = project.filter(|_| written == 0) {
+        db.execute(
+            "UPDATE usage_events SET project=?3 WHERE account=?1 AND key=?2 AND project IS NULL",
+            params![account, key, project],
+        )
+        .map_err(|_| "Cannot save project attribution.")?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_thresholds_recomputes_alerts_from_the_same_account_reading() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let snapshot = json!({"accountId":"fixture","observedAt":DAY,"windows":[{"id":"two-days",
+            "durationMins":2880,"resetsAt":2*DAY,"remainingPercent":74.}]});
+        store.save(&snapshot).unwrap();
+        assert_eq!(
+            store.forecasts(&snapshot, DAY).unwrap()[0]["underuseHint"],
+            true
+        );
+        store
+            .save_settings(&crate::settings::Settings {
+                critical_remaining_percent: 75.,
+                warning_remaining_percent: 85.,
+                ..Default::default()
+            })
+            .unwrap();
+        let row = &store.forecasts(&snapshot, DAY).unwrap()[0];
+        assert_eq!(row["alert"], "critical");
+        assert_eq!(row["underuseHint"], false);
+        assert_eq!(row["projectedRemainingPercent"], 48.);
+        assert_eq!(store.observation_count("fixture").unwrap(), 1);
+    }
+
+    #[test]
+    fn breakdowns_use_current_accounts_and_exact_rolling_ranges() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let accounts = std::collections::BTreeMap::from([("claude", "one"), ("codex", "two")]);
+        let now = 40 * DAY;
+        for (account, key, at, project, price) in [
+            ("one", "first", now - DAY, Some("aureum"), Some(100)),
+            ("two", "second", now, Some("aureum"), None),
+            ("one", "week", now - 7 * DAY, None, Some(0)),
+            ("one", "month", now - 30 * DAY, None, None),
+            ("one", "old", now - 30 * DAY - 1, None, None),
+            ("one", "future", now + 1, None, None),
+            (
+                "previous-account",
+                "hidden",
+                now,
+                Some("hidden"),
+                Some(5000),
+            ),
+        ] {
+            let request = crate::usage::Request {
+                model: Some("shared".into()),
+                project: project.map(str::to_owned),
+                input: 10,
+                output: 2,
+                cache_read: 5,
+                cache_write: 3,
+                reasoning: Some(1),
+                cost_micros: price,
+                ..Default::default()
+            };
+            insert_usage(
+                &store.0,
+                account,
+                "claude_transcript",
+                key,
+                at as i64,
+                &request,
+            )
+            .unwrap();
+        }
+        let day = store.usage_breakdowns(&accounts, 1, now).unwrap();
+        assert_eq!(day["models"].as_array().unwrap().len(), 2);
+        assert_eq!(day["models"][0]["providers"], json!(["claude"]));
+        assert_eq!(day["models"][1]["costMicros"], Value::Null);
+        assert_eq!(
+            day["projects"],
+            json!([{"name":"aureum","providers":["claude","codex"],"requests":2,
+            "input":20,"output":4,"cacheRead":10,"cacheWrite":6,"totalTokens":40,
+            "pricedRequests":1,"costMicros":100,"other":false}])
+        );
+        for (days, count) in [(7, 1), (30, 2)] {
+            let rows = store.usage_breakdowns(&accounts, days, now).unwrap();
+            let unknown = rows["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == "(unattributed)")
+                .unwrap();
+            assert_eq!(unknown["requests"], count);
+            assert_eq!(unknown["costMicros"], 0);
+        }
+        assert!(store.usage_breakdowns(&accounts, 28, now).is_err());
+    }
+
+    #[test]
+    fn current_ledger_upgrade_preserves_sequences_and_resumes_without_a_filename() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let old = Store::open(&path).unwrap();
+        // Recreate the immediately preceding schema, which already had upload_seq.
+        old.0.execute_batch("DROP TABLE usage_events;
+            CREATE TABLE usage_events (upload_seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, source TEXT, key TEXT,
+            occurred_at INTEGER, surface TEXT, model TEXT, effort TEXT, speed TEXT, query_source TEXT, agent TEXT,
+            input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER, reasoning INTEGER, cost_micros INTEGER,
+            origin TEXT, UNIQUE(account,key));
+            INSERT INTO usage_events (upload_seq,account,key,input) VALUES (19,'one','request',42);
+            INSERT INTO log_cursors VALUES ('claude_transcript','/home/synthetic-user/old.jsonl',321,'{}');").unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let row: (i64, i64, Option<String>) = store
+                .0
+                .query_row(
+                    "SELECT upload_seq,input,project FROM usage_events",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (19, 42, None));
+            let cursors = store.log_cursors("claude_transcript").unwrap();
+            assert_eq!(
+                cursors[&crate::local_logs::cursor_key("/home/synthetic-user/old.jsonl")].offset,
+                321
+            );
+            let key: String = store
+                .0
+                .query_row("SELECT path FROM log_cursors", [], |row| row.get(0))
+                .unwrap();
+            assert!(!key.contains('/') && !key.contains("synthetic-user"));
+        }
+        let legacy_name = b"/home/synthetic-user/old.jsonl";
+        assert!(!std::fs::read(&path)
+            .unwrap()
+            .windows(legacy_name.len())
+            .any(|w| w == legacy_name));
+    }
 
     #[test]
     fn upgrading_usage_events_keeps_legacy_rows_and_their_later_origin() {
@@ -1468,8 +1708,8 @@ mod tests {
                 claude: true,
                 ..Default::default()
             },
-            local_logs: false,
             compact_windows: Some(vec![CompactWindow::ClaudeFiveHour]),
+            ..Default::default()
         };
         store.save_settings(&selected).unwrap();
         drop(store);
@@ -1671,6 +1911,7 @@ mod tests {
         let mut store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
         let transcript = crate::usage::Request {
             surface: "cli".into(),
+            project: Some("blackglass".into()),
             input: 1,
             ..Default::default()
         };
@@ -1681,7 +1922,7 @@ mod tests {
                 "/logs/a.jsonl".into(),
                 crate::local_logs::Cursor {
                     offset: 42,
-                    state: json!({"session":"s"}),
+                    state: json!({"skip":true}),
                 },
             )],
         };
@@ -1689,10 +1930,17 @@ mod tests {
             .ingest_local_logs("claude_transcript", "claude:one", scan)
             .unwrap();
         let cursors = store.log_cursors("claude_transcript").unwrap();
-        assert_eq!(cursors["/logs/a.jsonl"].offset, 42);
-        assert_eq!(cursors["/logs/a.jsonl"].state["session"], "s");
+        assert_eq!(
+            cursors[&crate::local_logs::cursor_key("/logs/a.jsonl")].offset,
+            42
+        );
+        assert_eq!(
+            cursors[&crate::local_logs::cursor_key("/logs/a.jsonl")].state["skip"],
+            true
+        );
         assert!(store.log_cursors("codex_rollout").unwrap().is_empty());
         let telemetry = crate::usage::Request {
+            project: None,
             cost_micros: Some(9),
             ..transcript.clone()
         };
@@ -1713,6 +1961,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!((source.as_str(), cost), ("otel", 9));
+        insert_usage(&store.0, "claude:one", "otel", "claude:r2", 100, &telemetry).unwrap();
+        insert_usage(
+            &store.0,
+            "claude:one",
+            "claude_transcript",
+            "claude:r2",
+            100,
+            &transcript,
+        )
+        .unwrap();
+        let rows = store
+            .usage_breakdowns(
+                &std::collections::BTreeMap::from([("claude", "claude:one")]),
+                1,
+                100,
+            )
+            .unwrap();
+        assert_eq!(rows["projects"][0]["name"], "blackglass");
+        assert_eq!(rows["projects"][0]["requests"], 2);
+        assert_eq!(rows["projects"][0]["costMicros"], 18);
         let readings: i64 = store
             .0
             .query_row("SELECT COUNT(*) FROM limit_readings", [], |row| row.get(0))
@@ -1732,8 +2000,7 @@ mod tests {
         let path = directory.path().join("rollout.jsonl");
         let mut store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
         let header = json!({"type":"session_meta","payload":{"id":"s1","instructions":"private"}});
-        let context =
-            json!({"type":"turn_context","payload":{"model":"gpt-5.6-sol","effort":"high"}});
+        let context = json!({"type":"turn_context","payload":{"model":"gpt-5.6-sol","effort":"high","cwd":"/home/private/work/blackglass"}});
         let count = codex_token_count(
             json!({"input_tokens":12,"cached_input_tokens":3,"output_tokens":4,
             "reasoning_output_tokens":1,"total_tokens":17,"nested":{"text":["private"]}}),
@@ -1761,7 +2028,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&state).unwrap(),
             json!({
-                "model":"gpt-5.6-sol","effort":"high","session_bytes":[0, header.to_string().len()+1],
+                "model":"gpt-5.6-sol","effort":"high","project":"blackglass","session_bytes":[0, header.to_string().len()+1],
                 "total":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":4,"reasoning_output_tokens":1}
             })
         );
@@ -1790,11 +2057,7 @@ mod tests {
         }
         let store = Store::open(&db_path).unwrap();
         let cursors = store.log_cursors("codex_rollout").unwrap();
-        let key = if cfg!(windows) {
-            path.to_string_lossy().to_lowercase()
-        } else {
-            path.to_string_lossy().into_owned()
-        };
+        let key = crate::local_logs::cursor_key(&path.to_string_lossy());
         assert_eq!(cursors[&key].offset, (header.to_string().len() + 1) as u64);
         assert_eq!(cursors[&key].state["partial_end"], json!(initial.len()));
         let second = crate::local_logs::scan(
@@ -1839,8 +2102,10 @@ mod tests {
                 ],
             )
             .unwrap();
+        drop(store);
+        let store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
         let cursors = store.log_cursors("codex_rollout").unwrap();
-        let cursor = &cursors[path.to_string_lossy().as_ref()];
+        let cursor = &cursors[&crate::local_logs::cursor_key(&path.to_string_lossy())];
         assert_eq!(cursor.offset, prefix.len() as u64);
         assert_eq!(
             cursor.state,

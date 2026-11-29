@@ -16,6 +16,46 @@ const MIN_WEIGHTED: f64 = 50_000.0;
 /// Active days needed before rates are shown.
 const MIN_DAYS: usize = 3;
 
+/// Aggregate in SQLite before ranking. The overflow bucket retains every omitted
+/// request, including its pricing coverage, and never collides with a project named Other.
+pub(crate) fn breakdown_rows(
+    db: &rusqlite::Connection,
+    accounts: &str,
+    since: i64,
+    now: i64,
+    by_model: bool,
+) -> rusqlite::Result<Vec<Value>> {
+    const TOP: i64 = 10;
+    let mut query = db.prepare_cached(
+        "WITH grouped AS (
+            SELECT CASE WHEN ?4 THEN COALESCE(NULLIF(model,''),'(unknown)') ELSE COALESCE(project,'(unattributed)') END AS name,
+                CASE WHEN ?4 THEN active.key ELSE '' END AS model_provider,
+                group_concat(DISTINCT active.key) AS providers, count(*) AS requests,
+                sum(input) AS input, sum(output) AS output, sum(cache_read) AS cache_read, sum(cache_write) AS cache_write,
+                sum(input + output + cache_read + cache_write) AS tokens,
+                sum(cost_micros) AS cost, count(cost_micros) AS priced
+            FROM json_each(?1) active JOIN usage_events e ON e.account = active.value
+            WHERE occurred_at BETWEEN ?2 AND ?3 GROUP BY name, model_provider
+        ), ranked AS (
+            SELECT *, row_number() OVER (ORDER BY tokens DESC, cost DESC, name, model_provider) AS pos FROM grouped
+        )
+        SELECT CASE WHEN pos > ?5 THEN 'Other' ELSE name END, group_concat(providers), sum(requests),
+            sum(input), sum(output), sum(cache_read), sum(cache_write), sum(tokens), sum(cost), sum(priced), pos > ?5
+        FROM ranked GROUP BY min(pos, ?5 + 1) ORDER BY min(pos)")?;
+    let rows = query.query_map(rusqlite::params![accounts, since, now, by_model, TOP], |r| {
+        let names: String = r.get(1)?;
+        let providers: std::collections::BTreeSet<_> = names.split(',').collect();
+        Ok(json!({
+            "name": r.get::<_, String>(0)?, "providers": providers, "requests": r.get::<_, i64>(2)?,
+            "input": r.get::<_, i64>(3)?, "output": r.get::<_, i64>(4)?,
+            "cacheRead": r.get::<_, i64>(5)?, "cacheWrite": r.get::<_, i64>(6)?,
+            "totalTokens": r.get::<_, i64>(7)?, "costMicros": r.get::<_, Option<i64>>(8)?,
+            "pricedRequests": r.get::<_, i64>(9)?, "other": r.get::<_, bool>(10)?
+        }))
+    })?;
+    rows.collect()
+}
+
 pub struct Reading {
     pub window: String,
     pub at: i64,
@@ -559,6 +599,63 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_ten_groups_keep_overflow_tokens_prices_and_providers() {
+        let mut store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        for n in 0..12 {
+            let (provider, source) = if n % 2 == 0 {
+                ("claude", "claude_transcript")
+            } else {
+                ("codex", "codex_rollout")
+            };
+            let name = if n == 11 {
+                "Other".into()
+            } else {
+                format!("project-{n}")
+            };
+            let request = crate::usage::Request {
+                project: Some(name.clone()),
+                model: Some(name),
+                input: n + 1,
+                output: 1,
+                cost_micros: (n % 2 == 0).then_some(125),
+                ..Default::default()
+            };
+            store
+                .ingest_local_logs(
+                    source,
+                    provider,
+                    crate::local_logs::Scan {
+                        requests: vec![(n.to_string(), 100, request)],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let result = store
+            .usage_breakdowns(
+                &BTreeMap::from([("codex", "codex"), ("claude", "claude")]),
+                1,
+                100,
+            )
+            .unwrap();
+        for dimension in ["models", "projects"] {
+            let rows = result[dimension].as_array().unwrap();
+            assert_eq!(rows.len(), 11);
+            assert_eq!(rows[0]["name"], "Other");
+            assert_eq!(rows[0]["other"], false);
+            assert_eq!(rows[9]["totalTokens"], 4);
+            let other = &rows[10];
+            assert_eq!(other["name"], "Other");
+            assert_eq!(other["other"], true);
+            assert_eq!(other["providers"], json!(["claude", "codex"]));
+            assert_eq!(other["totalTokens"], 5);
+            assert_eq!(other["requests"], 2);
+            assert_eq!(other["costMicros"], 125);
+            assert_eq!(other["pricedRequests"], 1);
+        }
+    }
 
     #[test]
     fn away_review_explains_part_of_an_allowance_step_with_local_and_cloud_usage() {

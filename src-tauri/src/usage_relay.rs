@@ -360,6 +360,7 @@ pub fn unwire(row: &Value, device: &str) -> Option<(i64, crate::usage::Keyed)> {
             amount("at")?,
             crate::usage::Request {
                 surface,
+                project: None,
                 model: text("model"),
                 effort: text("effort"),
                 speed: text("speed"),
@@ -882,9 +883,10 @@ mod tests {
 
     #[test]
     fn rows_round_trip_and_this_computers_rows_are_skipped() {
-        let request = crate::usage::Request {
+        let mut request = crate::usage::Request {
             surface: "cli".into(),
             model: Some("m".into()),
+            project: Some("local-project".into()),
             input: 1,
             output: 2,
             cache_read: 3,
@@ -893,6 +895,9 @@ mod tests {
             ..Default::default()
         };
         let mut row = wire("claude:[\"a\",\"o\"]", "claude:r1", 10, &request, "other");
+        assert!(!row.to_string().contains("local-project") && row.get("project").is_none());
+        row["project"] = json!("ignored-on-import");
+        request.project = None;
         assert_eq!(row["provider"], "claude");
         row["seq"] = json!(7);
         let (seq, (account, key, at, parsed)) = unwire(&row, "mine").unwrap();

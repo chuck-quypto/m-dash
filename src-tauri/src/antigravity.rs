@@ -182,6 +182,7 @@ pub fn normalize(payload: Value, now: u64) -> Result<Value, String> {
                 "label": label,
                 "balance": format!("{amount}"),
                 "unlimited": false,
+                "resetsAt": parse_reset(bucket, now),
             }));
         }
     }

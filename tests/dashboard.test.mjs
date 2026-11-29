@@ -30,6 +30,62 @@ function closeDialog(dialog, choice) {
   dialog.dispatchEvent(new dialog.ownerDocument.defaultView.Event('close'));
 }
 
+test('breakdowns switch rolling ranges, retain keyboard focus and ignore a late response', async t => {
+  let finishWeek;
+  const ranges = [];
+  const { document } = await preview(t, window => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command !== 'usage_breakdowns') return invoke(command, args);
+      ranges.push(args.days);
+      const row = { name: `<project-${args.days}>`, providers: ['claude','codex'], requests: 2,
+        input: 10, output: 2, cacheRead: 5, cacheWrite: 3, totalTokens: 20, costMicros: 12500, pricedRequests: 1 };
+      const result = { models: [{ ...row, name: 'model-a', providers: ['claude'] }], projects: [row] };
+      if (args.days === 7) await new Promise(resolve => { finishWeek = resolve; });
+      return result;
+    };
+  });
+  document.querySelector('nav [data-page="usage"]').click();
+  const day = document.querySelector('[data-breakdown-days="1"]');
+  assert.ok(day);
+  day.focus();
+  day.click();
+  await setImmediate();
+  finishWeek();
+  await setImmediate();
+  assert.deepEqual(ranges, [7, 1]);
+  assert.equal(document.activeElement, day);
+  assert.equal(day.getAttribute('aria-pressed'), 'true');
+  const table = document.querySelector('#by-project table');
+  assert.equal(table.querySelector('th[scope="row"]').textContent, '<project-1>');
+  assert.match(table.textContent, /Claude, Codex/);
+  assert.match(table.textContent, /1 of 2 priced/);
+  assert.match(table.textContent, /100%/);
+  assert.equal(document.querySelectorAll('#by-model th[scope="col"]').length, 10);
+});
+
+test('saving alert thresholds validates the pair and updates the overview from the same reading', async t => {
+  const { document, window } = await preview(t);
+  assert.match(document.querySelector('.support.pacing').textContent, /65% projected unused/);
+  document.querySelector('nav [data-page="connections"]').click();
+  const change = (id, value) => {
+    const input = document.getElementById(id);
+    input.value = value;
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    return input;
+  };
+  change('warningRemainingPercent', '2');
+  assert.equal(document.querySelector('#preferences').checkValidity(), false);
+  change('criticalRemainingPercent', '0.5');
+  assert.equal(document.querySelector('#preferences').checkValidity(), true);
+  change('warningRemainingPercent', '85.5');
+  document.querySelector('#save-settings').click();
+  await setImmediate();
+  document.querySelector('nav [data-page="overview"]').click();
+  assert.equal(document.querySelector('.support.pacing'), null);
+  assert.match(document.querySelector('main').textContent, /Under 85.5% left/);
+});
+
 test('ledger drafts stay mounted through the timer and incoming readings, then submit once', async t => {
   const additions = [];
   const { document, window, tick } = await preview(t, window => {

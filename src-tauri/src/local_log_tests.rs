@@ -170,11 +170,7 @@ fn failed_refresh_defers_local_rows_and_cursors_until_the_new_account_is_verifie
     assert_eq!(counts(), [1, 1, 1, 1]);
     for ((kind, _), positions) in files.into_iter().zip(cursors()) {
         let file = root(kind).unwrap().join("session.jsonl");
-        let key = if cfg!(windows) {
-            file.to_string_lossy().to_lowercase()
-        } else {
-            file.to_string_lossy().into_owned()
-        };
+        let key = crate::local_logs::cursor_key(&file.to_string_lossy());
         assert_eq!(positions[&key].offset, file.metadata().unwrap().len());
     }
 

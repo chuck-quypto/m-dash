@@ -7,6 +7,8 @@ pub struct Request {
     /// Where the request ran: `cli`, `desktop`, `cloud`, an SDK entrypoint, or `codex`.
     pub surface: String,
     pub model: Option<String>,
+    /// Local-only project directory leaf, when the session log identifies one.
+    pub project: Option<String>,
     pub effort: Option<String>,
     pub speed: Option<String>,
     /// The provider's purpose label, such as a main thread, subagent or compaction.
@@ -23,6 +25,39 @@ pub struct Request {
 
 /// A request with its account, dedupe key and time.
 pub type Keyed = (String, String, i64, Request);
+
+/// Only an individual directory name may cross into a cursor or a ledger row.
+pub(crate) fn project_label(leaf: &str) -> Option<String> {
+    if leaf.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let clean: String = leaf.chars().filter(|c| !c.is_control()).collect();
+    let bounded: String = clean.trim().chars().take(64).collect();
+    let clean = bounded.trim_end();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+        || !clean.chars().any(char::is_alphanumeric)
+        || clean.starts_with('-')
+        || (clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes().get(1..3) == Some(b"--"))
+        || [
+            "root",
+            "home",
+            "homes",
+            "users",
+            "documents and settings",
+            ".worktrees",
+            "worktrees",
+            ".git",
+        ]
+        .iter()
+        .any(|name| clean.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
 
 /// Allowance windows in a normalized snapshot, as (window id, used percent, reset time).
 pub fn windows(snapshot: &serde_json::Value) -> Vec<(String, f64, Option<i64>)> {

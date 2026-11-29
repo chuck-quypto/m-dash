@@ -345,7 +345,7 @@ fn update_forecasts(inner: &mut Inner) {
         if let Some(snapshot) = snapshot {
             let mut forecasts = inner
                 .store
-                .forecasts(snapshot, collector::now())
+                .forecasts_with_settings(snapshot, collector::now(), &inner.dashboard.settings)
                 .unwrap_or_else(|message| {
                     vec![serde_json::json!({"label":"Capacity","reason":message})]
                 });
@@ -357,6 +357,16 @@ fn update_forecasts(inner: &mut Inner) {
                     forecast["alert"] = serde_json::Value::Null;
                     forecast["alertReason"] = serde_json::Value::Null;
                     forecast["runsOutAt"] = serde_json::Value::Null;
+                    forecast["underuseHint"] = serde_json::json!(false);
+                    for field in [
+                        "targetPerDay",
+                        "targetPerHour",
+                        "projectedRemainingPercent",
+                        "paceRunsOutAt",
+                    ] {
+                        forecast[field] = serde_json::Value::Null;
+                    }
+                    forecast["paceLastsToReset"] = serde_json::json!(false);
                     forecast["reason"] =
                         serde_json::json!("Reconnect or refresh this provider before estimating.");
                 }
@@ -1260,6 +1270,21 @@ fn system_name() -> String {
 
 /// A page of the account's usage rows, or with `csv` every matching row as CSV text.
 #[tauri::command]
+fn usage_breakdowns(app: tauri::AppHandle, days: u64) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    let inner = state
+        .0
+        .lock()
+        .map_err(|_| "The collector state is unavailable.")?;
+    let accounts = ledger_snapshots(&inner.dashboard)
+        .filter_map(|(provider, snapshot, _)| Some((provider, snapshot["accountId"].as_str()?)))
+        .collect();
+    inner
+        .store
+        .usage_breakdowns(&accounts, days, collector::now())
+}
+
+#[tauri::command]
 fn usage_list(
     app: tauri::AppHandle,
     provider: String,
@@ -1354,7 +1379,7 @@ pub fn run() {
         }))
         .manage(CompactState::default())
         .manage(mobile_sync::State::default())
-        .invoke_handler(tauri::generate_handler![mobile_sync::sync_relay,mobile_sync::sync_status,mobile_sync::sync_pair,mobile_sync::sync_approve,mobile_sync::sync_revoke,get_dashboard, get_compact_dashboard, set_ledger_days, add_ledger_mark, remove_ledger_mark, set_device_name, review_away_usage, usage_list, open_dashboard, refresh_dashboard,save_settings,set_claude_enabled,set_claude_ping,connect_openrouter,disconnect_openrouter,open_openrouter_settings,usage_relay::usage_relay_status,usage_relay::usage_relay_create,usage_relay::usage_relay_join,usage_relay::usage_relay_leave])
+        .invoke_handler(tauri::generate_handler![mobile_sync::sync_relay,mobile_sync::sync_status,mobile_sync::sync_pair,mobile_sync::sync_approve,mobile_sync::sync_revoke,get_dashboard, get_compact_dashboard, set_ledger_days, add_ledger_mark, remove_ledger_mark, set_device_name, review_away_usage, usage_list, usage_breakdowns, open_dashboard, refresh_dashboard,save_settings,set_claude_enabled,set_claude_ping,connect_openrouter,disconnect_openrouter,open_openrouter_settings,usage_relay::usage_relay_status,usage_relay::usage_relay_create,usage_relay::usage_relay_join,usage_relay::usage_relay_leave])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             macos_lifecycle::install(app.handle());
@@ -1697,7 +1722,9 @@ mod log_consent_tests {
             1
         );
         assert_eq!(
-            inner.store.log_cursors(Kind::Codex.source()).unwrap()["fixture.jsonl"].offset,
+            inner.store.log_cursors(Kind::Codex.source()).unwrap()
+                [&local_logs::cursor_key("fixture.jsonl")]
+                .offset,
             42
         );
     }
@@ -1832,11 +1859,7 @@ mod log_consent_tests {
         scan_as_b(Ok(reading_b.clone()));
         assert_eq!(rows(a), saved_a);
         assert_eq!(rows(b)["total"], 1);
-        let key = if cfg!(windows) {
-            file.to_string_lossy().to_lowercase()
-        } else {
-            file.to_string_lossy().into_owned()
-        };
+        let key = local_logs::cursor_key(&file.to_string_lossy());
         assert_eq!(positions()[&key].offset, file.metadata().unwrap().len());
     }
 }

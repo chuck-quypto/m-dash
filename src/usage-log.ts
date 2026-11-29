@@ -10,12 +10,48 @@ export interface UsageList { rows: UsageRow[]; steps: UsageStep[]; total: number
 const escape = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!));
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-const usd = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+const usd = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
 const time = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
 export const emptyFilter = (provider: LedgerProvider, days = 28): UsageFilter => ({ provider, days, date: '', where: '', model: '', purpose: '', page: 0 });
 
 const usageProviderNames: Record<LedgerProvider, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
+
+interface BreakdownRow {
+  name: string; providers: LedgerProvider[]; requests: number; totalTokens: number;
+  other: boolean;
+  input: number; output: number; cacheRead: number; cacheWrite: number;
+  costMicros: number | null; pricedRequests: number;
+}
+export interface Breakdowns { models: BreakdownRow[]; projects: BreakdownRow[] }
+
+function breakdownTable(rows: BreakdownRow[], model: boolean) {
+  if (!rows.length) return '<p class="empty">No recorded requests in this range.</p>';
+  const total = rows.reduce((sum, row) => sum + row.totalTokens, 0);
+  const columns = [model ? 'Model' : 'Project', 'Provider', 'Requests', ...(model ? ['Input', 'Output', 'Cache read', 'Cache write'] : []), 'Total tokens', 'Share', 'Est. API USD'];
+  const body = rows.map(row => {
+    const share = total ? row.totalTokens / total * 100 : 0;
+    const price = row.costMicros == null ? '—' : usd.format(row.costMicros / 1e6);
+    const coverage = row.pricedRequests > 0 && row.pricedRequests < row.requests ? `<small>${row.pricedRequests} of ${row.requests} priced</small>` : '';
+    const counts = [row.requests, ...(model ? [row.input, row.output, row.cacheRead, row.cacheWrite] : []), row.totalTokens];
+    return `<tr><th scope="row">${escape(row.name)}${row.other ? ' <small>(remaining groups)</small>' : ''}</th><td>${row.providers.map(p => escape(usageProviderNames[p])).join(', ')}</td>
+      ${counts.map(n => `<td class="numeric">${number.format(n)}</td>`).join('')}
+      <td class="numeric share">${number.format(share)}%<meter aria-hidden="true" min="0" max="100" value="${share}"></meter></td>
+      <td class="numeric">${price}${coverage}</td></tr>`;
+  }).join('');
+  return `<div class="breakdown-scroll" tabindex="0" role="region" aria-label="Usage by ${model ? 'model' : 'project'}"><table>
+    <caption class="sr-only">Recorded usage by ${model ? 'model' : 'project'}</caption><thead><tr>${columns.map((name, i) => `<th scope="col"${i >= 2 ? ' class="numeric"' : ''}>${name}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+export function breakdownPanels(days: number, data: Breakdowns | null, error: string | null) {
+  const range = ([1, 7, 30] as const).map(d => `<button type="button" id="breakdown-${d}" data-breakdown-days="${d}" class="text-button${days === d ? ' active' : ''}" aria-pressed="${days === d}">${d === 1 ? '24h' : `${d}d`}</button>`).join('');
+  const panels = data ? (['models', 'projects'] as const).map(key => {
+    const model = key === 'models';
+    return `<section id="by-${model ? 'model' : 'project'}"><h3>By ${model ? 'Model' : 'Project'}</h3>${breakdownTable(data[key], model)}</section>`;
+  }).join('') : `<p class="empty" role="status">${escape(error ?? 'Loading breakdowns…')}</p>`;
+  return `<section class="panel breakdowns"><div class="section-heading"><h2>Usage breakdowns</h2><div class="ledger-range" role="group" aria-label="Breakdown range">${range}</div></div>
+    <p class="support">Recorded requests across enabled accounts, ranked by total tokens. API estimates cover requests with a reported price.</p>${panels}</section>`;
+}
 
 function select(id: string, label: string, value: string, options: [string, string][]) {
   return `<label>${label} <select id="${id}">${options.map(([option, text]) => `<option value="${escape(option)}"${option === value ? ' selected' : ''}>${escape(text)}</option>`).join('')}</select></label>`;

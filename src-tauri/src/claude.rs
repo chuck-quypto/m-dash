@@ -451,6 +451,7 @@ pub fn normalize_telemetry(value: Value, now: u64) -> Result<Vec<TelemetryEvent>
                         };
                         let detail = crate::usage::Request {
                             surface,
+                            project: None,
                             model: label("model"),
                             effort: label("effort"),
                             speed: label("speed"),

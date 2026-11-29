@@ -1,3 +1,4 @@
+use crate::settings::Settings;
 use serde_json::{json, Value};
 
 struct Resource {
@@ -7,12 +8,25 @@ struct Resource {
     remaining: f64,
     consumed: f64,
     resets_at: Option<u64>,
-    // Allowance windows only: the provider's window id and length, for pace alerts.
-    window: Option<(Value, u64)>,
+    window_id: Option<Value>,
+    duration_seconds: Option<u64>,
+    blocked: bool,
+}
+
+pub(crate) fn deadline(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let date = time::OffsetDateTime::parse(
+            value.as_str()?,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok()?;
+        date.unix_timestamp().try_into().ok()
+    })
 }
 
 fn resources(snapshot: &Value) -> Vec<Resource> {
     let mut result = Vec::new();
+    let period_end = deadline(&snapshot["periodEnd"]).or_else(|| deadline(&snapshot["resetsAt"]));
     if let Some(windows) = snapshot["windows"].as_array() {
         for window in windows {
             if let Some(remaining) = window["remainingPercent"]
@@ -32,10 +46,12 @@ fn resources(snapshot: &Value) -> Vec<Resource> {
                     remaining,
                     consumed: 100. - remaining,
                     resets_at: window["resetsAt"].as_u64(),
-                    window: window["durationMins"]
+                    window_id: Some(window["id"].clone()),
+                    blocked: window["blocked"] == true || snapshot["ordinaryUsageAllowed"] == false,
+                    duration_seconds: window["durationMins"]
                         .as_u64()
                         .filter(|minutes| *minutes > 0)
-                        .map(|minutes| (window["id"].clone(), minutes * 60)),
+                        .and_then(|minutes| minutes.checked_mul(60)),
                 });
             }
         }
@@ -47,19 +63,25 @@ fn resources(snapshot: &Value) -> Vec<Resource> {
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|n| n.is_finite());
             if let Some(remaining) = balance.filter(|_| credit["unlimited"] != true) {
+                let reset = deadline(&credit["resetsAt"])
+                    .or_else(|| deadline(&credit["periodEnd"]))
+                    .or(period_end);
                 result.push(Resource {
                     key: json!([
                         "credit",
                         credit["id"],
                         snapshot["plan"],
-                        snapshot["availableResets"]
+                        snapshot["availableResets"],
+                        reset
                     ]),
                     label: format!("{} credits", credit["label"].as_str().unwrap_or("Provider")),
                     unit: "credits",
                     remaining,
                     consumed: -remaining,
-                    resets_at: None,
-                    window: None,
+                    resets_at: reset,
+                    window_id: None,
+                    duration_seconds: None,
+                    blocked: false,
                 });
             }
         }
@@ -70,42 +92,41 @@ fn resources(snapshot: &Value) -> Vec<Resource> {
         snapshot["totalCreditsUsd"].as_f64(),
     ) {
         result.push(Resource {
-            key: json!(["openrouter-usd", total]),
+            key: json!(["openrouter-usd", total, period_end]),
             label: "Prepaid balance".into(),
             unit: "USD",
             remaining,
             consumed,
-            resets_at: None,
-            window: None,
+            resets_at: period_end,
+            window_id: None,
+            duration_seconds: None,
+            blocked: false,
         });
     }
     if let Some(cents) = snapshot["prepaidCents"].as_f64() {
         result.push(Resource {
-            key: json!(["grok-usd", snapshot["plan"], snapshot["periodEnd"]]),
+            key: json!(["grok-usd", snapshot["plan"], period_end]),
             label: "Prepaid balance".into(),
             unit: "USD",
             remaining: cents / 100.,
             consumed: -cents / 100.,
-            resets_at: None,
-            window: None,
+            resets_at: period_end,
+            window_id: None,
+            duration_seconds: None,
+            blocked: false,
         });
     }
     if let Some(remaining) = snapshot["remainingPercent"].as_f64() {
-        let resets_at = snapshot["periodEnd"]
-            .as_str()
-            .and_then(|text| {
-                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                    .ok()
-            })
-            .and_then(|date| u64::try_from(date.unix_timestamp()).ok());
         result.push(Resource {
             key: json!(["grok-quota", snapshot["plan"], snapshot["periodEnd"]]),
             label: "Included allowance".into(),
             unit: "percentage points",
             remaining,
             consumed: 100. - remaining,
-            resets_at,
-            window: None,
+            resets_at: period_end,
+            window_id: None,
+            duration_seconds: None,
+            blocked: false,
         });
     }
     result
@@ -151,29 +172,35 @@ fn samples(
 // Colors and markers for an allowance window, as agreed in issue #4. Amber ("warning") means the
 // allowance may run out before its reset, red ("critical") that it will run out well before it, and
 // "surge" that the last stretch ran far above the window's average on an otherwise healthy bar.
-fn alert(resource: &Resource, observations: &[Value], latest: u64, result: &mut Value) {
+fn alert(
+    resource: &Resource,
+    observations: &[Value],
+    latest: u64,
+    settings: &Settings,
+    result: &mut Value,
+) {
     let remaining = resource.remaining;
-    let mut level = if remaining < 5. {
+    let mut level = if remaining < settings.critical_remaining_percent {
         2
-    } else if remaining < 20. {
+    } else if remaining < settings.warning_remaining_percent {
         1
     } else {
         0
     };
     let mut reason = "low";
-    let (Some((id, length)), Some(reset)) = (&resource.window, resource.resets_at) else {
+    let (Some(length), Some(reset)) = (resource.duration_seconds, resource.resets_at) else {
         set_alert(result, level, reason, None);
         return;
     };
-    result["windowId"] = id.clone();
-    let opened = reset.saturating_sub(*length);
+    let seconds_left = reset.saturating_sub(latest);
+    let elapsed = length.saturating_sub(seconds_left);
     // The average is meaningless early in a window, so pace rules wait for a tenth of it to pass.
-    if latest <= opened || reset <= latest || (latest - opened) * 10 < *length {
+    if seconds_left == 0 || elapsed < length.div_ceil(10) {
         set_alert(result, level, reason, None);
         return;
     }
-    let left = (reset - latest) as f64;
-    let average = resource.consumed.max(0.) / (latest - opened) as f64;
+    let left = seconds_left as f64;
+    let average = resource.consumed.max(0.) / elapsed as f64;
     // Time left at the same average pace the pace alerts use, so the two can't disagree.
     let pace_runs_out = latest as f64 + remaining / average;
     if average > 0. && pace_runs_out < reset as f64 {
@@ -182,6 +209,9 @@ fn alert(resource: &Resource, observations: &[Value], latest: u64, result: &mut 
         result["paceLastsToReset"] = json!(true);
     }
     let projected = average * left;
+    let unused = (remaining - projected).clamp(0., 100.);
+    result["projectedRemainingPercent"] = json!(unused);
+    set_targets(result, remaining, left);
     let pace = if projected > 2. * remaining {
         2
     } else if projected > remaining {
@@ -197,7 +227,7 @@ fn alert(resource: &Resource, observations: &[Value], latest: u64, result: &mut 
     }
     if level == 0 {
         // Recent pace: the last 30 minutes of a window up to five hours long, else the last 2 hours.
-        let lookback = if *length <= 5 * 3600 { 1800 } else { 7200 };
+        let lookback = if length <= 5 * 3600 { 1800 } else { 7200 };
         let recent = samples(resource, observations, latest, lookback);
         if let Some(&(first_at, first_consumed)) = recent.last() {
             let span = latest - first_at;
@@ -219,7 +249,19 @@ fn alert(resource: &Resource, observations: &[Value], latest: u64, result: &mut 
             }
         }
     }
+    result["underuseHint"] = json!(
+        settings.show_underuse_hints
+            && !resource.blocked
+            && level == 0
+            && left <= 0.6 * length as f64
+            && unused > settings.underuse_threshold_percent
+    );
     set_alert(result, level, reason, runs_out);
+}
+
+fn set_targets(result: &mut Value, remaining: f64, seconds_left: f64) {
+    result["targetPerHour"] = json!(remaining.max(0.) / (seconds_left / 3600.));
+    result["targetPerDay"] = json!(remaining.max(0.) / (seconds_left / 86400.));
 }
 
 fn set_alert(result: &mut Value, level: u8, reason: &str, runs_out: Option<f64>) {
@@ -238,38 +280,65 @@ fn set_alert(result: &mut Value, level: u8, reason: &str, runs_out: Option<f64>)
 }
 
 pub fn estimate(snapshot: &Value, observations: &[Value], now: u64) -> Vec<Value> {
+    estimate_with_settings(snapshot, observations, now, &Settings::default())
+}
+
+pub fn estimate_with_settings(
+    snapshot: &Value,
+    observations: &[Value],
+    now: u64,
+    settings: &Settings,
+) -> Vec<Value> {
     let latest = snapshot["observedAt"].as_u64().unwrap_or(0);
     resources(snapshot).into_iter().map(|resource| {
-        let mut result = json!({"label":resource.label,"unit":resource.unit,"observedAt":latest,"perHour":null,"exhaustsAt":null,"resetsAt":resource.resets_at,
-            "resetBeforeExhaustion":false,"sampleCount":0,"sampleMinutes":0,"reason":"Need at least 3 comparable readings across 15 minutes.",
-            "windowId":null,"alert":null,"alertReason":null,"runsOutAt":null,"recentMinutes":null,"surgeRatio":null,
-            "paceRunsOutAt":null,"paceLastsToReset":false});
-        if now.saturating_sub(latest)>360 || latest>now {
-            result["reason"]=json!("Latest reading is stale; refresh or resume activity."); return result;
+        let mut result = json!({
+            "label": resource.label, "unit": resource.unit, "windowId": resource.window_id,
+            "observedAt": latest, "resetsAt": resource.resets_at,
+            "perHour": null, "exhaustsAt": null, "resetBeforeExhaustion": false,
+            "sampleCount": 0, "sampleMinutes": 0, "reason": "Need at least 3 comparable readings across 15 minutes.",
+            "alert": null, "alertReason": null, "runsOutAt": null, "recentMinutes": null, "surgeRatio": null,
+            "paceRunsOutAt": null, "paceLastsToReset": false, "projectedRemainingPercent": null,
+            "targetPerDay": null, "targetPerHour": null, "underuseHint": false
+        });
+        if latest > now || now - latest > 360 {
+            result["reason"] = json!("Latest reading is stale; refresh or resume activity.");
+            return result;
         }
-        if resource.resets_at.is_some_and(|reset|reset<=now) {
-            result["reason"]=json!("The recorded reset has passed; waiting for a new window."); return result;
+        if resource.resets_at.is_some_and(|reset| reset <= now) {
+            result["reason"] = json!("The recorded reset has passed; waiting for a new window.");
+            return result;
         }
         if resource.unit == "percentage points" {
-            alert(&resource, observations, latest, &mut result);
+            alert(&resource, observations, latest, settings, &mut result);
+        } else if let Some(reset) = resource.resets_at {
+            set_targets(&mut result, resource.remaining, (reset - latest) as f64);
         }
-        let samples = samples(&resource, observations, latest, 6*3600);
-        let Some(&(first_at,first_consumed)) = samples.last() else {return result};
-        let elapsed = latest-first_at;
-        result["sampleCount"]=json!(samples.len()); result["sampleMinutes"]=json!(elapsed/60);
-        if samples.len()<3 || elapsed<900 || samples[0].0!=latest { return result }
-        let rate = (resource.consumed-first_consumed)*3600./elapsed as f64;
-        if !rate.is_finite() || rate<0. { return result }
-        result["perHour"]=json!(rate);
-        if rate<=1e-9 { result["reason"]=json!("No consumption observed in this interval."); return result }
-        let exhausts_at = latest as f64 + resource.remaining.max(0.)/rate*3600.;
+        let samples = samples(&resource, observations, latest, 6 * 3600);
+        let Some(&(first_at, first_consumed)) = samples.last() else { return result };
+        let elapsed = latest - first_at;
+        result["sampleCount"] = json!(samples.len());
+        result["sampleMinutes"] = json!(elapsed / 60);
+        if samples.len() < 3 || elapsed < 900 || samples[0].0 != latest {
+            return result;
+        }
+        let rate = (resource.consumed - first_consumed) * 3600. / elapsed as f64;
+        if !rate.is_finite() || rate < 0. {
+            return result;
+        }
+        result["perHour"] = json!(rate);
+        if rate <= 1e-9 {
+            result["reason"] = json!("No consumption observed in this interval.");
+            return result;
+        }
+        let exhausts_at = latest as f64 + resource.remaining.max(0.) / rate * 3600.;
         // Very distant dates imply false precision and may exceed a platform's date range.
-        if !exhausts_at.is_finite() || exhausts_at-latest as f64>366.*86400. {
-            result["reason"]=json!("At this pace, exhaustion is beyond one year; no date estimated."); return result;
+        if !exhausts_at.is_finite() || exhausts_at - latest as f64 > 366. * 86400. {
+            result["reason"] = json!("At this pace, exhaustion is beyond one year; no date estimated.");
+            return result;
         }
-        result["exhaustsAt"]=json!(exhausts_at);
-        result["resetBeforeExhaustion"]=json!(resource.resets_at.is_some_and(|reset|(reset as f64)<=exhausts_at));
-        result["reason"]=Value::Null;
+        result["exhaustsAt"] = json!(exhausts_at);
+        result["resetBeforeExhaustion"] = json!(resource.resets_at.is_some_and(|reset| reset as f64 <= exhausts_at));
+        result["reason"] = Value::Null;
         result
     }).collect()
 }
@@ -317,6 +386,89 @@ mod tests {
             .is_null());
     }
     const WEEK: u64 = 7 * 86400;
+
+    #[test]
+    fn unused_allowance_and_target_use_the_whole_window_average() {
+        // One day into a two-day window, 26 points spent. Another 26 leaves 48.
+        let at = 86_400;
+        let snapshot = json!({"observedAt":at,"windows":[{"id":"quota","durationMins":2880,
+            "resetsAt":2*at,"remainingPercent":74.}]});
+        let result = estimate(&snapshot, &[], at).remove(0);
+        assert_eq!(result["projectedRemainingPercent"], 48.);
+        assert_eq!(result["targetPerDay"], 74.);
+        assert_eq!(result["targetPerHour"], 74. / 24.);
+        assert_eq!(result["underuseHint"], true);
+        assert!(result["alert"].is_null());
+    }
+
+    #[test]
+    fn hints_wait_for_meaningful_elapsed_time_and_yield_to_alerts_and_preferences() {
+        let custom = Settings {
+            warning_remaining_percent: 40.,
+            critical_remaining_percent: 15.,
+            underuse_threshold_percent: 60.,
+            ..Settings::default()
+        };
+        let read = |at, remaining, settings: &Settings| {
+            estimate_with_settings(&quota(at, remaining, WEEK), &[], at, settings).remove(0)
+        };
+        assert!(read(WEEK / 10 - 1, 100., &custom)["targetPerDay"].is_null());
+        assert_eq!(
+            read(WEEK / 10, 100., &custom)["projectedRemainingPercent"],
+            100.
+        );
+        assert_eq!(read(WEEK * 2 / 5 - 1, 100., &custom)["underuseHint"], false);
+        assert_eq!(read(WEEK * 2 / 5, 100., &custom)["underuseHint"], true);
+        assert_eq!(read(WEEK / 2, 80., &custom)["underuseHint"], false); // exactly 60% unused
+        assert_eq!(read(WEEK / 2, 80.5, &custom)["underuseHint"], true);
+        let hidden = Settings {
+            show_underuse_hints: false,
+            ..custom.clone()
+        };
+        assert_eq!(read(WEEK / 2, 100., &hidden)["underuseHint"], false);
+        for (remaining, level) in [(14., "critical"), (15., "warning"), (39., "warning")] {
+            let forecast = read(WEEK * 99 / 100, remaining, &custom);
+            assert_eq!(forecast["alert"], level);
+            assert_eq!(forecast["alertReason"], "low");
+            assert_eq!(forecast["underuseHint"], false);
+        }
+        let early_exhaustion = read(WEEK / 2, 10., &custom);
+        assert_eq!(early_exhaustion["projectedRemainingPercent"], 0.);
+        assert_eq!(early_exhaustion["underuseHint"], false);
+        let mut blocked = quota(WEEK / 2, 100., WEEK);
+        blocked["windows"][0]["blocked"] = json!(true);
+        assert_eq!(estimate(&blocked, &[], WEEK / 2)[0]["underuseHint"], false);
+        let recent: Vec<_> = (0..=12)
+            .map(|n| quota(WEEK / 2 - 7200 + n * 600, 96. - 0.5 * n as f64, WEEK))
+            .collect();
+        let surge = &estimate(recent.last().unwrap(), &recent, WEEK / 2)[0];
+        assert_eq!(surge["alert"], "surge");
+        assert_eq!(surge["projectedRemainingPercent"], 80.);
+        assert_eq!(surge["underuseHint"], false);
+    }
+
+    #[test]
+    fn credit_targets_use_only_a_reported_future_deadline_and_the_balance_unit() {
+        let at = 86_400;
+        let s = json!({"observedAt":at,"credits":[{"id":"one","balance":"24","periodEnd":"1970-01-04T00:00:00Z"},
+            {"id":"two","balance":"10","resetsAt":2*at},{"id":"unknown","balance":"15"},
+            {"id":"expired","balance":"10","resetsAt":at},{"balance":"100","unlimited":true}]});
+        let rows = estimate(&s, &[], at);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["targetPerDay"], 12.);
+        assert_eq!(rows[0]["targetPerHour"], 0.5);
+        assert!(rows[0]["projectedRemainingPercent"].is_null());
+        assert_eq!(rows[1]["targetPerDay"], 10.);
+        assert!(rows[2]["targetPerDay"].is_null() && rows[3]["targetPerHour"].is_null());
+        assert!(estimate(&s, &[], at + 361)[0]["targetPerDay"].is_null());
+        let dollars = estimate(
+            &json!({"observedAt":at,"prepaidCents":1250,"periodEnd":2*at}),
+            &[],
+            at,
+        );
+        assert_eq!(dollars[0]["unit"], "USD");
+        assert_eq!(dollars[0]["targetPerDay"], 12.5);
+    }
 
     #[test]
     fn each_new_window_builds_its_rate_from_its_own_readings() {

@@ -37,6 +37,10 @@ struct Window {
 struct Credits {
     balance: Option<String>,
     unlimited: bool,
+    #[serde(default)]
+    resets_at: Value,
+    #[serde(default)]
+    period_end: Value,
 }
 
 #[derive(Deserialize)]
@@ -122,7 +126,9 @@ pub fn normalize(limits: Value) -> Result<Value, String> {
                     return Err("Codex returned an invalid credit balance.".into());
                 }
             }
-            credits.push(json!({"id":id,"label":label,"balance":credit.balance,"unlimited":credit.unlimited}));
+            let reset = crate::forecast::deadline(&credit.resets_at)
+                .or_else(|| crate::forecast::deadline(&credit.period_end));
+            credits.push(json!({"id":id,"label":label,"balance":credit.balance,"unlimited":credit.unlimited,"resetsAt":reset}));
         }
     }
     let available_resets = limits
