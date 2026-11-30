@@ -12,6 +12,7 @@ interface Allowance {
   resetsAt: number | null;
   observedAt: number | null;
   status: 'fresh' | 'stale' | 'unavailable' | 'resetPending' | 'restricted';
+  lowThreshold?: number | null;
   alert: Alert | null; alertReason: AlertReason | null; runsOutAt: number | null; surgeRatio: number | null;
 }
 

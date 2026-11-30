@@ -1,5 +1,5 @@
 use crate::dashboard::Dashboard;
-use crate::settings::CompactWindow;
+use crate::settings::{CompactWindow, Settings};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -20,6 +20,7 @@ pub struct Allowance {
     pub alert: Option<&'static str>,
     /// "low", "pace", "surge" or "restricted": why the alert applies.
     pub alert_reason: Option<&'static str>,
+    pub low_threshold: Option<f64>,
     pub runs_out_at: Option<u64>,
     pub surge_ratio: Option<f64>,
     #[serde(skip)]
@@ -186,7 +187,7 @@ pub fn allowances(dashboard: &Dashboard, now: u64) -> Vec<Allowance> {
         if row.status == "fresh" && blocked {
             row.status = "restricted";
         }
-        assess(&mut row, &dashboard.forecasts);
+        assess(&mut row, &dashboard.forecasts, &dashboard.settings);
         rows.push(row);
         if rows.len() == 4 {
             break;
@@ -244,7 +245,7 @@ fn row(
 
 // Takes the alert worked out with the forecasts (src-tauri/src/forecast.rs), falling back to the
 // remaining-percent rules when no forecast covers this window.
-fn assess(row: &mut Allowance, forecasts: &[Value]) {
+fn assess(row: &mut Allowance, forecasts: &[Value], settings: &Settings) {
     if row.status == "restricted" {
         row.alert = Some("critical");
         row.alert_reason = Some("restricted");
@@ -265,8 +266,8 @@ fn assess(row: &mut Allowance, forecasts: &[Value]) {
     });
     let (alert, reason) = match forecast {
         Some(forecast) => (forecast["alert"].as_str(), forecast["alertReason"].as_str()),
-        None if remaining < 5. => (Some("critical"), Some("low")),
-        None if remaining < 20. => (Some("warning"), Some("low")),
+        None if remaining < settings.critical_remaining_percent => (Some("critical"), Some("low")),
+        None if remaining < settings.warning_remaining_percent => (Some("warning"), Some("low")),
         None => (None, None),
     };
     row.alert = match alert {
@@ -281,6 +282,13 @@ fn assess(row: &mut Allowance, forecasts: &[Value]) {
         Some("surge") => Some("surge"),
         _ => None,
     };
+    if row.alert_reason == Some("low") {
+        row.low_threshold = Some(if row.alert == Some("critical") {
+            settings.critical_remaining_percent
+        } else {
+            settings.warning_remaining_percent
+        });
+    }
     if let Some(forecast) = forecast.filter(|_| row.alert.is_some()) {
         row.runs_out_at = forecast["runsOutAt"].as_f64().map(|at| at as u64);
         row.surge_ratio = forecast["surgeRatio"].as_f64();
@@ -465,11 +473,11 @@ mod tests {
                     antigravity: true,
                     ..Default::default()
                 },
-                local_logs: false,
                 compact_windows: Some(vec![
                     CompactWindow::AntigravityGeminiFiveHour,
                     CompactWindow::AntigravityThirdPartyFiveHour,
                 ]),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -507,8 +515,7 @@ mod tests {
                     codex: true,
                     ..Default::default()
                 },
-                local_logs: false,
-                compact_windows: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -871,7 +878,7 @@ mod tests {
             window_id: Some("codex/primary".into()),
             ..Allowance::default()
         };
-        assess(&mut codex, &forecasts);
+        assess(&mut codex, &forecasts, &Settings::default());
         assert_eq!(
             (
                 codex.alert,
@@ -888,7 +895,7 @@ mod tests {
             window_id: Some("codex/secondary".into()),
             ..Allowance::default()
         };
-        assess(&mut other, &forecasts);
+        assess(&mut other, &forecasts, &Settings::default());
         assert_eq!(
             other.alert, None,
             "another window's forecast does not apply"
@@ -899,17 +906,26 @@ mod tests {
             status: "fresh",
             ..Allowance::default()
         };
-        assess(&mut low, &[]);
+        assess(&mut low, &[], &Settings::default());
         assert_eq!(
             (low.alert, low.alert_reason),
             (Some("warning"), Some("low"))
+        );
+        let settings = Settings {
+            critical_remaining_percent: 16.,
+            ..Settings::default()
+        };
+        assess(&mut low, &[], &settings);
+        assert_eq!(
+            (low.alert, low.low_threshold),
+            (Some("critical"), Some(16.))
         );
         let mut blocked = Allowance {
             remaining_percent: Some(90.),
             status: "restricted",
             ..Allowance::default()
         };
-        assess(&mut blocked, &[]);
+        assess(&mut blocked, &[], &Settings::default());
         assert_eq!(
             (blocked.alert, blocked.alert_reason),
             (Some("critical"), Some("restricted"))
@@ -919,7 +935,7 @@ mod tests {
             status: "stale",
             ..Allowance::default()
         };
-        assess(&mut stale, &[]);
+        assess(&mut stale, &[], &Settings::default());
         assert_eq!(stale.alert, None, "saved readings stay grey");
     }
 }

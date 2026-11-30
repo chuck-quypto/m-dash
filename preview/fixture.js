@@ -5,12 +5,16 @@ const listeners = new Map();
 const now = () => Math.floor(Date.now()/1000);
 let ledgerRange = 28;
 let deviceName = 'Windows PC';
-let settings = {providers:{codex:true,claude:true,grok:true,openrouter:true,antigravity:true},compactWindows:null,localLogs:false};
+let settings = {providers:{codex:true,claude:true,grok:true,openrouter:true,antigravity:true},compactWindows:null,localLogs:false,warningRemainingPercent:20,criticalRemainingPercent:5,underuseThresholdPercent:35,showUnderuseHints:true};
 const state = () => ({
   settings,needsSetup:false,
   claudePing:{enabled:false,message:'Off. No automatic model requests.',lastAttempt:null,lastTokens:null},
   refreshing:false,lastAttempt:now(),nextRefresh:Object.values(settings.providers).some(Boolean)?now()+60:null,observations:3,
   error:null,grokError:null,claudeError:null,claudeUsageError:null,claudeEnabled:false,openrouterError:null,openrouterConfigured:false,consistency,ledgerDays:ledgerRange,usageChannel:true,computers:{name:deviceName,cloudLastUsage:now()-5400,others:[{name:'Studio Mac',details:'m-dash 0.6.0;logs=1;feed=0',announcedAt:now()-3600,lastUsage:now()-7200},{name:null,details:null,announcedAt:null,lastUsage:now()-5*86400}]},usageRelayError:null,forecasts:[
+    {provider:'Antigravity',label:'Gemini weekly',unit:'percentage points',windowId:'gemini-weekly',observedAt:now(),resetsAt:now()+3*86400,
+      perHour:null,reason:'Need at least 3 comparable readings across 15 minutes.',paceLastsToReset:true,projectedRemainingPercent:65,
+      targetPerDay:80/3,targetPerHour:80/72,underuseHint:settings.showUnderuseHints && settings.underuseThresholdPercent<65 && settings.warningRemainingPercent<=80,
+      alert:settings.criticalRemainingPercent>80?'critical':settings.warningRemainingPercent>80?'warning':null,alertReason:'low'},
     {provider:'Codex',label:'Codex',unit:'percentage points',observedAt:now(),perHour:12,exhaustsAt:now()+6000,resetsAt:now()+7200,resetBeforeExhaustion:false,sampleCount:8,sampleMinutes:40,reason:null,windowId:'codex/primary',alert:'critical',alertReason:'pace',runsOutAt:now()+2400,surgeRatio:null},
     {provider:'Codex',label:'Codex',unit:'percentage points',observedAt:now(),perHour:2,exhaustsAt:now()+117000,resetsAt:now()+172800,resetBeforeExhaustion:false,sampleCount:12,sampleMinutes:120,reason:null,windowId:'codex/secondary',alert:'surge',alertReason:'surge',runsOutAt:now()+117000,surgeRatio:2.4},
     {provider:'Claude',label:'Five-hour allowance',unit:'percentage points',observedAt:now(),perHour:30,exhaustsAt:now()+5400,resetsAt:now()+4000,resetBeforeExhaustion:true,sampleCount:6,sampleMinutes:30,reason:null,windowId:'five_hour',alert:'warning',alertReason:'pace',runsOutAt:now()+3600,surgeRatio:null}
@@ -21,7 +25,7 @@ const state = () => ({
   ],credits:[],availableResets:null,resetDetails:[],lifetimeTokens:1200000,peakDailyTokens:50000,dailyUsage:[{date:'2026-10-12',tokens:20000},{date:'2026-10-13',tokens:50000}],usageError:null},
   claude:{observedAt:now(),quotaObservedAt:now(),source:'Claude Code account usage',windows:[{id:'five_hour',label:'Five-hour allowance',durationMins:300,remainingPercent:45,usedPercent:55,resetsAt:now()+4000}],observedTokens:10,observedSince:now()-3600,lastTokenAt:now(),dailyUsage:[]},
   grok:{observedAt:now(),plan:'Synthetic fixture',remainingPercent:75,prepaidCents:1000,onDemandCapCents:null,onDemandUsedCents:null,periodEnd:new Date((now()+172800)*1000).toISOString()},openrouter:null,
-  antigravity:{observedAt:now(),plan:'Google AI Ultra',source:'Antigravity CLI',windows:[{id:'gemini-5h',label:'Gemini',durationMins:300,remainingPercent:88,usedPercent:12,resetsAt:now()+12000,blocked:false},{id:'gemini-weekly',label:'Gemini',durationMins:10080,remainingPercent:96,usedPercent:4,resetsAt:now()+500000,blocked:false},{id:'3p-5h',label:'Claude & GPT',durationMins:300,remainingPercent:100,usedPercent:0,resetsAt:now()+18000,blocked:false}],credits:[],observedTokens:142000,observedSince:now()-7200,lastTokenAt:now()-120,dailyUsage:[{date:'2026-10-13',tokens:142000}]}
+  antigravity:{observedAt:now(),plan:'Google AI Ultra',source:'Antigravity CLI',windows:[{id:'gemini-5h',label:'Gemini',durationMins:300,remainingPercent:88,usedPercent:12,resetsAt:now()+12000,blocked:false},{id:'gemini-weekly',label:'Gemini',durationMins:10080,remainingPercent:80,usedPercent:20,resetsAt:now()+3*86400,blocked:false},{id:'3p-5h',label:'Claude & GPT',durationMins:300,remainingPercent:100,usedPercent:0,resetsAt:now()+18000,blocked:false}],credits:[],observedTokens:142000,observedSince:now()-7200,lastTokenAt:now()-120,dailyUsage:[{date:'2026-10-13',tokens:142000}]}
 });
 const ledgerDays=(seed,hidden)=>Array.from({length:21},(_,i)=>{const date=new Date(Date.UTC(2026,9,8+i)).toISOString().slice(0,10);const weighted=200000+((i*seed)%7)*60000;const explained=weighted*1e-5;const unattributed=i>=hidden?2+(i%3):0;return {date,points:explained+unattributed,weighted,explained,unattributed};});
 const ledgerWindow=(id,label,seed,hidden,change)=>{const days=ledgerDays(seed,hidden);const points=days.reduce((s,d)=>s+d.points,0);const explained=days.reduce((s,d)=>s+d.explained,0);return {id,label,enough:true,activeDays:21,pointsPerMillion:10,pointsPerDollar:id.startsWith('codex')?null:0.8,rateDays:id==='codex/secondary'?7:21,rateRange:[8,12],points,explained,unattributed:points-explained,idlePoints:6,idleSteps:[now()-3600*3,now()-3600*27,now()-3600*51,now()-3600*75],change,days};};
@@ -61,6 +65,16 @@ window.__TAURI_INTERNALS__={
         ...(settings.providers.codex?{codex:{account:'fixture',windows:[makeWindow('Codex · weekly',4,[{...codex,points:1.1}])],observed:[codex]}}:{}),
         ...(settings.providers.claude?{claude:{account:'fixture',windows:[makeWindow('7-day allowance',12,[{...terminal,points:4},{...cloud,points:2}])],observed:[terminal,cloud]}}:{})
       };
+    }
+    if(command==='usage_breakdowns'){
+      const models = [
+        ['claude','claude-opus-5-5',24000,8500],
+        ['codex','gpt-5.6-sol',16500,null],
+      ].filter(([provider])=>settings.providers[provider]).map(([provider,name,input,price])=>({
+        name,providers:[provider],requests:args.days,input:input*args.days,output:3000*args.days,cacheRead:8000*args.days,cacheWrite:0,
+        totalTokens:(input+11000)*args.days,costMicros:price===null?null:price*args.days,pricedRequests:price===null?0:args.days,other:false,
+      }));
+      return {models,projects:models.map((row,i)=>({...row,name:i?'(unattributed)':'demo-dashboard'}))};
     }
     if(command==='usage_list'){
       if(args.csv)return {csv:'time_utc,where\n',total:1,truncated:false};

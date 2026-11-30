@@ -48,7 +48,7 @@ fn failed_refresh_defers_local_rows_and_cursors_until_the_new_account_is_verifie
             Kind::Codex => "sessions",
             Kind::Claude => "projects",
             Kind::AntigravityCli => "agy-cli",
-            Kind::AntigravityDesktop => "agy-desktop",
+            Kind::Antigravity => "agy-desktop",
             Kind::AntigravityIde => "agy-ide",
         }))
     };
@@ -89,7 +89,7 @@ fn failed_refresh_defers_local_rows_and_cursors_until_the_new_account_is_verifie
                     json!({"timestamp":"2026-10-30T00:00:10Z","type":"assistant","requestId":format!("request-{n}"),
                     "message":{"model":"synthetic","usage":{"input_tokens":n}}})
                 }
-                Kind::AntigravityCli | Kind::AntigravityDesktop | Kind::AntigravityIde => {
+                Kind::AntigravityCli | Kind::Antigravity | Kind::AntigravityIde => {
                     json!({"step_index":n,"type":"PLANNER_RESPONSE","status":"DONE",
                     "created_at":"2026-10-30T00:00:10Z","model":"synthetic","input_tokens":n,"output_tokens":1})
                 }
@@ -170,11 +170,7 @@ fn failed_refresh_defers_local_rows_and_cursors_until_the_new_account_is_verifie
     assert_eq!(counts(), [1, 1, 1, 1]);
     for ((kind, _), positions) in files.into_iter().zip(cursors()) {
         let file = root(kind).unwrap().join("session.jsonl");
-        let key = if cfg!(windows) {
-            file.to_string_lossy().to_lowercase()
-        } else {
-            file.to_string_lossy().into_owned()
-        };
+        let key = crate::local_logs::cursor_key(&file.to_string_lossy());
         assert_eq!(positions[&key].offset, file.metadata().unwrap().len());
     }
 

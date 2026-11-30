@@ -4,9 +4,9 @@ import { listen } from '@tauri-apps/api/event';
 import './style.css';
 import { updateView } from './update-view';
 import { openMobileSync } from './mobile-sync';
-import { emptyFilter, usageLogPage, type UsageFilter, type UsageList } from './usage-log';
+import { breakdownPanels, emptyFilter, usageLogPage, type Breakdowns, type UsageFilter, type UsageList } from './usage-log';
 import { awayUsagePanel, consistencyPage, ledgerCsv, remainingWorth, type AwayAccounts, type AwayReview, type Computers, type LedgerProvider, type Ledgers } from './consistency';
-import { alertMark, alertSentence, timeLeftSentence, windowAlert, type Alert, type AlertReason } from './alerts';
+import { alertMark, alertSentence, defaultAlertThresholds, pacingSentence, timeLeftSentence, windowAlert, windowForecast, type Alert, type AlertReason, type AlertThresholds, type PaceFacts } from './alerts';
 import brandMark from './brand/cnd-monogram-hybrid-transparent.png';
 
 interface Allowance {
@@ -40,7 +40,7 @@ interface Dashboard {
   usageChannel?: boolean;
   usageRelayError: string | null;
 }
-interface Forecast {
+interface Forecast extends PaceFacts {
   provider: string; label: string; unit: string; observedAt: number;
   perHour: number | null; exhaustsAt: number | null; resetsAt: number | null;
   resetBeforeExhaustion: boolean; sampleCount: number; sampleMinutes: number; reason: string | null;
@@ -49,10 +49,12 @@ interface Forecast {
 }
 type Provider = 'codex' | 'claude' | 'grok' | 'openrouter' | 'antigravity';
 type CompactWindow = 'codexFiveHour' | 'codexWeekly' | 'claudeFiveHour' | 'claudeWeekly' | 'grokAllowance' | 'antigravityGeminiFiveHour' | 'antigravityGeminiWeekly' | 'antigravityThirdPartyFiveHour' | 'antigravityThirdPartyWeekly';
-interface Settings {
+interface Settings extends AlertThresholds {
   providers: Record<Provider, boolean>;
   compactWindows: CompactWindow[] | null;
   localLogs: boolean;
+  underuseThresholdPercent: number;
+  showUnderuseHints: boolean;
 }
 const providerNames: Record<Provider, string> = { codex: 'Codex', claude: 'Claude', grok: 'Grok', openrouter: 'OpenRouter', antigravity: 'Antigravity' };
 const compactChoices: { id: CompactWindow; provider: Provider; label: string }[] = [
@@ -70,6 +72,7 @@ interface AntigravitySnapshot {
   observedAt: number; plan: string | null; windows: Allowance[];
   credits: { id: string; label: string; balance: string | null; unlimited: boolean }[];
   source: string;
+  observedRequests?: number;
   observedTokens: number | null; observedSince: number | null; lastTokenAt: number | null;
   dailyUsage: { date: string; tokens: number }[];
 }
@@ -91,7 +94,7 @@ interface GrokSnapshot {
 }
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
-let state: Dashboard = { settings: { providers: { codex: false, claude: false, grok: false, openrouter: false, antigravity: false }, compactWindows: null, localLogs: false }, needsSetup: false, snapshot: null, error: null, refreshing: false, lastAttempt: null, nextRefresh: null, observations: 0, grok: null, grokError: null, claude: null, claudeError: null, claudeUsageError: null, claudeEnabled: false, claudePing: { enabled: false, message: "Off. No automatic model requests.", lastAttempt: null, lastTokens: null }, openrouter: null, openrouterError: null, openrouterConfigured: false, antigravity: null, antigravityError: null, forecasts: [], consistency: {}, usageRelayError: null };
+let state: Dashboard = { settings: { providers: { codex: false, claude: false, grok: false, openrouter: false, antigravity: false }, compactWindows: null, localLogs: false, ...defaultAlertThresholds, underuseThresholdPercent: 35, showUnderuseHints: true }, needsSetup: false, snapshot: null, error: null, refreshing: false, lastAttempt: null, nextRefresh: null, observations: 0, grok: null, grokError: null, claude: null, claudeError: null, claudeUsageError: null, claudeEnabled: false, claudePing: { enabled: false, message: "Off. No automatic model requests.", lastAttempt: null, lastTokens: null }, openrouter: null, openrouterError: null, openrouterConfigured: false, antigravity: null, antigravityError: null, forecasts: [], consistency: {}, usageRelayError: null };
 let page: 'overview' | 'history' | 'consistency' | 'usage' | 'connections' = 'overview';
 const localDateTime = (epoch: number) => new Date(epoch - new Date(epoch).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 const away: AwayReview = { start: '', end: '', busy: false, error: '', result: null };
@@ -123,6 +126,28 @@ let usageFilter: UsageFilter | null = null;
 let usageList: UsageList | null | undefined;
 let usageError: string | null = null;
 let usageRequest = 0;
+let breakdownDays = 7;
+let breakdowns: Breakdowns | null = null;
+let breakdownError: string | null = null;
+let breakdownRequest = 0;
+
+async function loadBreakdowns() {
+  const request = ++breakdownRequest;
+  breakdowns = null;
+  breakdownError = null;
+  try {
+    const data = await invoke<Breakdowns>('usage_breakdowns', { days: breakdownDays });
+    if (request === breakdownRequest) breakdowns = data;
+  } catch (error) { if (request === breakdownRequest) breakdownError = String(error); }
+  if (request === breakdownRequest && page === 'usage') render('refresh');
+}
+
+function reloadUsage() {
+  usageList = undefined;
+  usageError = null;
+  void loadUsage();
+  void loadBreakdowns();
+}
 const ledgerProviders = (): LedgerProvider[] => (['codex', 'claude', 'antigravity'] as const).filter(provider => state.settings.providers[provider]);
 function currentUsageFilter() {
   const providers = ledgerProviders();
@@ -140,6 +165,7 @@ async function loadUsage() {
   if (request === usageRequest && page === 'usage') render('refresh');
 }
 function showUsage(change: Partial<UsageFilter>) {
+  if (page !== 'usage') void loadBreakdowns();
   usageFilter = { ...currentUsageFilter(), page: 0, ...change };
   usageList = undefined; usageError = null; page = 'usage'; render(); void loadUsage();
 }
@@ -177,12 +203,15 @@ function windowName(window: Allowance) {
 }
 // Marker after the value, time left at this pace and an alert sentence under it; stale readings keep the plain look.
 function alertParts(provider: string, windowId: string | null, remaining: number | null, resetsAt: number | null, restricted: boolean, stale: boolean) {
-  const facts = stale ? null : windowAlert(provider, windowId, remaining, resetsAt, restricted, state.forecasts);
+  const now = Date.now() / 1000;
+  stale ||= resetsAt != null && resetsAt <= now;
+  const facts = stale ? null : windowAlert(provider, windowId, remaining, resetsAt, restricted, state.forecasts, state.settings);
   const sentence = facts ? alertSentence(facts, dateTime) : '';
-  const left = stale || restricted ? '' : timeLeftSentence(provider, windowId, state.forecasts, Date.now() / 1000);
+  const pacing = state.settings.showUnderuseHints && !stale && !restricted && !facts?.alert ? pacingSentence(windowForecast(provider, windowId, state.forecasts), dateTime) : '';
+  const left = pacing || (stale || restricted ? '' : timeLeftSentence(provider, windowId, state.forecasts, now));
   const ledger = provider === 'Codex' || provider === 'Claude' || provider === 'Antigravity' ? provider.toLowerCase() as LedgerProvider : null;
   const worth = ledger && !restricted && !stale ? remainingWorth(state.consistency ?? {}, ledger, windowId, remaining) : '';
-  return { alert: facts?.alert ?? null, mark: alertMark(facts?.alert ?? null), left: `${left ? `<p class="support time-left">${escape(left)}</p>` : ''}${worth ? `<p class="support">${escape(worth)}</p>` : ''}`, line: sentence ? `<p class="alert-line" role="status">${alertMark(facts!.alert)} ${escape(sentence)}</p>` : '' };
+  return { alert: facts?.alert ?? null, mark: alertMark(facts?.alert ?? null), left: `${left ? `<p class="support ${pacing ? 'pacing' : 'time-left'}">${escape(left)}</p>` : ''}${worth ? `<p class="support">${escape(worth)}</p>` : ''}`, line: sentence ? `<p class="alert-line" role="status">${alertMark(facts!.alert)} ${escape(sentence)}</p>` : '' };
 }
 function openrouterCard() {
   const snapshot = state.openrouter;
@@ -212,13 +241,19 @@ function antigravityCard() {
   const stale = snapshot && (state.antigravityError != null || Date.now() / 1000 - snapshot.observedAt > 360);
   const windows = snapshot?.windows ?? [];
   const credits = snapshot?.credits ?? [];
+  const requests = snapshot?.observedRequests ?? 0;
+  const tokens = snapshot?.observedTokens ?? 0;
+  const localUsage = [
+    requests ? `<strong>${metric(requests, true)}</strong> local request${requests === 1 ? '' : 's'}` : '',
+    tokens ? `<strong>${metric(tokens, true)}</strong> observed tokens` : '',
+  ].filter(Boolean).join(' · ');
   return `<article class="provider muted-card"><div class="provider-heading"><h3>Antigravity</h3><span>${escape(snapshot?.plan ?? 'Google AI CLI')}</span></div>
     ${windows.length ? `<div class="grok-metrics">${windows.map(window => { const alert = alertParts('Antigravity', window.id, window.remainingPercent, window.resetsAt, window.blocked === true, !!stale); return `<div><span class="resource-label">${escape(windowName(window))}</span><p class="unavailable">${metric(window.remainingPercent)}% left${alert.mark}</p><p class="support">Resets ${dateTime(window.resetsAt)}</p>${window.blocked ? '<p class="warning-text">Disabled or restricted</p>' : ''}${alert.left}${alert.line}</div>`; }).join('')}</div>` : '<p class="unavailable">Not connected</p>'}
     ${credits.length ? `<div class="grok-metrics">${credits.map(credit => `<div><span class="resource-label">${escape(credit.label)}</span><p class="unavailable">${credit.unlimited ? 'Unlimited' : credit.balance == null ? 'Unavailable' : metric(Number(credit.balance))}</p></div>`).join('')}</div>` : ''}
     ${snapshot ? `<p class="connection-state ${stale ? 'warning-text' : ''}">${stale ? 'Last known quota' : escape(snapshot.source || 'Antigravity CLI')} · ${age(snapshot.observedAt)}</p>` : '<p class="support">Reads your signed-in agy CLI quota without sending prompts. Run agy once to sign in, then refresh.</p>'}
-    ${snapshot?.observedTokens != null ? `<p class="support"><strong>${metric(snapshot.observedTokens, true)}</strong> local tokens observed since ${dateTime(snapshot.observedSince)}.</p>` : ''}
-    ${snapshot?.lastTokenAt != null ? `<p class="connection-state">Last token event · ${age(snapshot.lastTokenAt)}</p>` : ''}
-    <p class="support">${state.settings.localLogs ? 'Local transcripts across Antigravity CLI, App, and IDE supply per-request token history.' : 'Turn on Local session logs in Settings to include per-request token burn from Antigravity CLI, App, and IDE.'}</p>
+    ${localUsage ? `<p class="support">${localUsage} since ${dateTime(snapshot?.observedSince ?? null)}.</p>` : ''}
+    ${snapshot?.lastTokenAt != null ? `<p class="connection-state">Last local request · ${age(snapshot.lastTokenAt)}</p>` : ''}
+    ${state.settings.localLogs ? '' : '<p class="support">Turn on Local session logs in Settings to record Antigravity CLI, App, and IDE requests.</p>'}
     ${state.antigravityError ? `<p class="warning-text" role="status">${escape(state.antigravityError)}</p>` : ''}</article>`;
 }
 function grokCard() {
@@ -242,10 +277,12 @@ function outlook() {
   return `<section class="panel"><h2>Capacity outlook</h2><p class="support">Recent observed pace · estimates assume that pace continues.</p>${state.forecasts.length ? state.forecasts.map(forecast => {
     const stale = Date.now() / 1000 - forecast.observedAt > 360;
     const unavailable = stale || forecast.perHour == null;
+    const creditPace = state.settings.showUnderuseHints && !stale && forecast.unit !== 'percentage points' && (forecast.resetsAt ?? 0) > Date.now() / 1000
+      ? pacingSentence(forecast, dateTime) : '';
     const rate = forecast.unit === 'USD' ? usd.format(forecast.perHour ?? 0) : `${metric(forecast.perHour)} ${forecast.unit}`;
-    const detail = stale ? 'Latest reading is stale; waiting for fresh activity.' : forecast.reason ?? (forecast.resetBeforeExhaustion ? `Reset comes first: ${dateTime(forecast.resetsAt)}.` : `Estimated exhaustion ${dateTime(forecast.exhaustsAt)}.`);
-    return `<div class="forecast-row"><strong>${escape(forecast.provider)} · ${escape(forecast.label)}</strong><span class="forecast-rate">${unavailable ? 'Estimate unavailable' : `${rate} / hour`}</span><p class="support">${escape(detail)}</p>${unavailable ? '' : `<p class="footnote">${forecast.sampleCount} readings over ${forecast.sampleMinutes} minutes · observed ${age(forecast.observedAt)}</p>`}</div>`;
-  }).join('') : '<p class="empty">Connect an account to start observing resource use.</p>'}<p class="footnote">Requires 3 readings spanning 15 minutes, using up to 6 hours of history. Resets, top-ups, plan changes, corrections and gaps over 15 minutes start a new baseline. Prepaid credit estimates exclude included allowances.</p></section>`;
+    const detail = stale ? 'Latest reading is stale; waiting for fresh activity.' : forecast.reason ?? (forecast.resetBeforeExhaustion ? `${forecast.unit === 'percentage points' ? 'Reset comes first' : 'Period ends before estimated exhaustion'} · ${dateTime(forecast.resetsAt)}.` : `Estimated exhaustion ${dateTime(forecast.exhaustsAt)}.`);
+    return `<div class="forecast-row"><strong>${escape(forecast.provider)} · ${escape(forecast.label)}</strong><span class="forecast-rate">${unavailable ? 'Estimate unavailable' : `${rate} / hour`}</span><p class="support">${escape(detail)}</p>${creditPace ? `<p class="support pacing">${escape(creditPace)}</p>` : ''}${unavailable ? '' : `<p class="footnote">${forecast.sampleCount} readings over ${forecast.sampleMinutes} minutes · observed ${age(forecast.observedAt)}</p>`}</div>`;
+  }).join('') : '<p class="empty">Connect an account to start observing resource use.</p>'}<p class="footnote">Recent burn rates require 3 readings spanning 15 minutes, using up to 6 hours of history. Dated balance targets use the latest balance and period end. Resets, top-ups, plan changes, corrections and gaps over 15 minutes start a new baseline. Prepaid credit estimates exclude included allowances.</p></section>`;
 }
 function overview() {
   const enabled = state.settings.providers;
@@ -271,14 +308,17 @@ function history() {
   if (!sources.length) return '<section class="panel"><h2>Daily token history</h2><p class="empty">No enabled provider supplies token history. Saved history is kept when you turn an account off.</p><button class="text-button" data-page="connections">Choose providers in Settings →</button></section>';
   if (!sources.includes(historyProvider)) historyProvider = sources[0];
   const snapshot = historyProvider === 'codex' ? state.snapshot : historyProvider === 'claude' ? state.claude : historyProvider === 'antigravity' ? state.antigravity : state.openrouter;
-  const description = historyProvider === 'codex' ? 'Provider-reported account day buckets, retained across refreshes. Provider day labels are preserved; the newest day can be incomplete or delayed.' : historyProvider === 'claude' ? 'Local Claude Code tokens collected while this dashboard was running, grouped by UTC day. Includes input, output, cache reads and cache creation. This is observed history, not account lifetime usage.' : historyProvider === 'antigravity' ? 'Local Antigravity tokens read from CLI, App, and IDE session transcripts on this device, grouped by UTC day. Includes fresh input, output, and cache reads. Enable Local session logs in Settings to collect them.' : 'Account token reports for completed UTC days. Today is unavailable. Imports update the previous 30 days and retain older days. Input plus output; cache and reasoning subsets are not counted again. Replacing the management key starts separate history.';
+  const description = historyProvider === 'codex' ? 'Provider-reported account day buckets, retained across refreshes. Provider day labels are preserved; the newest day can be incomplete or delayed.' : historyProvider === 'claude' ? 'Local Claude Code tokens collected while this dashboard was running, grouped by UTC day. Includes input, output, cache reads and cache creation. This is observed history, not account lifetime usage.' : historyProvider === 'antigravity' ? 'Token counts reported in Antigravity CLI, App, and IDE transcripts, grouped by UTC day. Includes input, output, cache reads, and cache writes when reported. Enable Local session logs in Settings to collect them.' : 'Account token reports for completed UTC days. Today is unavailable. Imports update the previous 30 days and retain older days. Input plus output; cache and reasoning subsets are not counted again. Replacing the management key starts separate history.';
   return `<section class="panel"><div class="section-heading"><h2>Daily token history</h2><select id="history-provider" aria-label="Token history source">${sources.map(value => `<option value="${value}" ${historyProvider === value ? 'selected' : ''}>${providerNames[value]}${value === 'claude' || value === 'antigravity' ? ' · local observed' : value === 'openrouter' ? ' · imported' : ' account'}</option>`).join('')}</select></div><p class="support">${description}</p>${snapshot?.dailyUsage.length ? `<table><caption class="sr-only">${escape(historyProvider)} daily token totals</caption><thead><tr><th scope="col">${historyProvider === 'codex' ? 'Provider day' : 'UTC day'}</th><th scope="col" class="numeric">Tokens</th></tr></thead><tbody>${[...snapshot.dailyUsage].reverse().map(day => `<tr><td>${escape(day.date)}</td><td class="numeric">${metric(day.tokens)}</td></tr>`).join('')}</tbody></table>` : '<p class="empty">No daily history has been reported.</p>'}</section>`;
 }
+type Threshold = keyof AlertThresholds | 'underuseThresholdPercent';
 function connections() {
   settingsDraft ??= structuredClone(state.settings);
   const draft = settingsDraft;
   const enabled = state.settings.providers;
   const ping = state.claudePing;
+  const threshold = (field: Threshold, label: string, min: number, max: number) =>
+    `<label>${label}<input id="${field}" data-threshold="${field}" type="number" min="${min}" max="${max}" step="any" required value="${Number.isFinite(draft[field]) ? draft[field] : ''}"></label>`;
   const descriptions: Record<Provider, string> = {
     codex: 'Signed-in Codex CLI · plan and allowance windows detected automatically',
     claude: 'Signed-in native Claude Code CLI · account allowances and optional local tokens',
@@ -292,7 +332,15 @@ function connections() {
     <fieldset ${setupBusy ? 'disabled' : ''}><legend>Tray icon and compact strip</legend><label class="setting-mode" for="compact-mode">Allowance windows <select id="compact-mode"><option value="auto" ${draft.compactWindows == null ? 'selected' : ''}>Choose automatically</option><option value="custom" ${draft.compactWindows != null ? 'selected' : ''}>Choose up to four</option></select></label>
     <p class="support">Automatic uses reported windows, prioritizing one per enabled provider, then weekly windows, up to four bars. All reported windows remain in the full dashboard. OpenRouter credits appear in the dashboard.</p>
     ${draft.compactWindows == null ? '' : `<div class="compact-options">${compactChoices.filter(choice => draft.providers[choice.provider]).map(choice => `<label class="setting-choice"><input id="window-${choice.id}" type="checkbox" data-window="${choice.id}" ${draft.compactWindows!.includes(choice.id) ? 'checked' : ''}><span>${choice.label}</span></label>`).join('') || '<p class="support">Select a provider with allowances above.</p>'}</div><p class="footnote">A selected window stays unavailable if your provider does not supply it. Limits are read from your account; no Plus/Pro setting is needed.</p>`}</fieldset>
-    <fieldset ${setupBusy ? 'disabled' : ''}><legend>Local session logs</legend><label class="setting-choice"><input id="local-logs" type="checkbox" ${draft.localLogs ? 'checked' : ''}><span><strong>Read Codex, Claude Code, and Antigravity session logs on this computer</strong><small>Adds per-request token counts by model and type, including sessions run while m-dash was closed, so allowance use can be compared with tokens. Only accounting fields are kept; conversation content is never stored.</small></span></label></fieldset>
+    <fieldset ${setupBusy ? 'disabled' : ''}><legend>Allowance alerts and pacing</legend>
+      <div class="usage-filters thresholds">
+        ${threshold('warningRemainingPercent', 'Warn below (% remaining)', 1, 90)}
+        ${threshold('criticalRemainingPercent', 'Critical below (% remaining)', 0.5, draft.warningRemainingPercent)}
+        ${threshold('underuseThresholdPercent', 'Pacing hint above (% projected unused)', 5, 95)}
+      </div>
+      <label class="setting-choice"><input id="show-underuse" type="checkbox" ${draft.showUnderuseHints ? 'checked' : ''}><span>Show pacing hints for allowances and dated credit balances</span></label>
+    </fieldset>
+    <fieldset ${setupBusy ? 'disabled' : ''}><legend>Local session logs</legend><label class="setting-choice"><input id="local-logs" type="checkbox" ${draft.localLogs ? 'checked' : ''}><span><strong>Read Codex, Claude Code, and Antigravity session logs on this computer</strong><small>Records requests, reported token counts, and available model and project folder names, including sessions run while m-dash was closed. Project names stay on this device.</small></span></label></fieldset>
     <div class="settings-actions"><button id="save-settings" class="refresh" type="submit" ${setupBusy ? 'disabled' : ''}>${setupBusy ? 'Saving…' : state.needsSetup ? 'Save and continue' : 'Save settings'}</button><button id="discard-settings" class="text-button" type="button" ${setupBusy ? 'disabled' : ''}>Revert changes</button><span class="support">Changes apply after saving.</span></div>${noticeLine('preferences')}</form></section>
     ${usageRelayPanel()}
     <section class="panel settings-panel"><h2>Mobile companion</h2><p>Opt-in encrypted sharing with Android. Credentials and pings stay here.</p><button id="mobile-sync" class="refresh">Set up mobile sync</button></section>
@@ -380,7 +428,7 @@ function render(mode: 'replace' | 'refresh' = 'replace') {
     <nav aria-label="Dashboard views">${(['overview', 'history', 'consistency', 'usage', 'connections'] as const).map(tab => `<button data-page="${tab}" class="tab ${page === tab ? 'active' : ''}" aria-current="${page === tab ? 'page' : 'false'}">${tab === 'history' ? 'Daily history' : tab === 'consistency' ? 'Allowance vs tokens' : tab === 'usage' ? 'Usage log' : tab === 'connections' ? 'Settings' : 'Overview'}</button>`).join('')}<span>${enabledCount ? `${enabledCount} provider${enabledCount === 1 ? '' : 's'} enabled` : 'Collection paused'}</span></nav>
     ${appError ? `<div class="error" role="alert">${escape(appError)}</div>` : ''}
     ${state.settings.providers.codex && state.error ? `<div class="error" role="status"><strong>Couldn’t refresh Codex.</strong> ${escape(state.error)}${state.snapshot ? ' Showing the last successful observation.' : ''}</div>` : ''}
-    <div id="dashboard-page">${page === 'overview' ? overview() : page === 'history' ? history() : page === 'consistency' ? noticeLine('ledger') + awayUsagePanel(away, state.consistency, state.settings.providers) + consistencyPage(state.consistency ?? {}, state.settings.providers, state.settings.localLogs, state.claudeEnabled, state.ledgerDays || 28, state.computers ?? {}, state.usageChannel ?? false) : page === 'usage' ? usageLogPage(currentUsageFilter(), usageList, usageError, ledgerProviders(), state.consistency ?? {}) : connections()}</div>
+    <div id="dashboard-page">${page === 'overview' ? overview() : page === 'history' ? history() : page === 'consistency' ? noticeLine('ledger') + awayUsagePanel(away, state.consistency, state.settings.providers) + consistencyPage(state.consistency ?? {}, state.settings.providers, state.settings.localLogs, state.claudeEnabled, state.ledgerDays || 28, state.computers ?? {}, state.usageChannel ?? false) : page === 'usage' ? (ledgerProviders().length ? breakdownPanels(breakdownDays, breakdowns, breakdownError) : '') + usageLogPage(currentUsageFilter(), usageList, usageError, ledgerProviders(), state.consistency ?? {}) : connections()}</div>
     <footer><span>m-dash ${escape(appVersion)} · Use the tray to open, refresh or quit</span><span>${state.nextRefresh ? `Next refresh ${dateTime(state.nextRefresh)}` : enabledCount ? 'Connect an account to collect readings' : 'Collection paused'}</span></footer></main>`;
   if (mode === 'refresh') updateView(root, html);
   else root.innerHTML = html;
@@ -404,7 +452,14 @@ function bindActions() {
     event.preventDefault();
     if (!away.busy) void reviewAwayUsage();
   });
-  click('[data-page]', button => { page = button.dataset.page as typeof page; notice = null; if (page === 'usage') { usageList = undefined; void loadUsage(); } render(); });
+  click('[data-page]', button => { page = button.dataset.page as typeof page; notice = null; if (page === 'usage') reloadUsage(); render(); });
+  click('[data-breakdown-days]', button => {
+    const days = Number(button.dataset.breakdownDays);
+    if (days === breakdownDays && !breakdownError) return;
+    breakdownDays = days;
+    void loadBreakdowns();
+    render('refresh');
+  });
   const openUsage = (element: HTMLElement) => showUsage({ provider: element.dataset.usageProvider as LedgerProvider, ...(element.dataset.usageDay ? { date: element.dataset.usageDay, where: '', model: '', purpose: '' } : { date: '', where: element.dataset.usageWhere ?? '', model: element.dataset.usageModel ?? '', purpose: element.dataset.usagePurpose ?? '' }) });
   click('[data-usage-provider]', openUsage);
   on('keydown', 'tr[data-usage-provider]', (row, event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openUsage(row); } });
@@ -467,6 +522,13 @@ function bindActions() {
     if (draft.compactWindows) draft.compactWindows = draft.compactWindows.filter(id => draft.providers[compactChoices.find(choice => choice.id === id)!.provider]);
     render();
   });
+  on('input', '[data-threshold]', control => {
+    const input = control as HTMLInputElement;
+    const field = input.dataset.threshold as Threshold;
+    settingsDraft![field] = input.valueAsNumber;
+    if (field === 'warningRemainingPercent') root.querySelector<HTMLInputElement>('#criticalRemainingPercent')!.max = input.value;
+  });
+  on('change', '#show-underuse', control => { settingsDraft!.showUnderuseHints = (control as HTMLInputElement).checked; });
   on('change', '#local-logs', control => { settingsDraft!.localLogs = (control as HTMLInputElement).checked; });
   on('change', '#compact-mode', control => {
     settingsDraft!.compactWindows = (control as HTMLSelectElement).value === 'auto' ? null : compactChoices.filter(choice => settingsDraft!.providers[choice.provider]).slice(0, 4).map(choice => choice.id);
@@ -555,7 +617,7 @@ async function start() {
     render(); return;
   }
   try {
-    await listen<Dashboard>('dashboard-updated', event => { state = event.payload; appError = ''; renderReadings(); });
+    await listen<Dashboard>('dashboard-updated', event => { state = event.payload; appError = ''; if (page === 'usage') reloadUsage(); renderReadings(); });
     appVersion = await getVersion().catch(() => '');
     state = await invoke<Dashboard>('get_dashboard');
     appError = '';
