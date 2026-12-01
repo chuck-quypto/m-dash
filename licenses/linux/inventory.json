@@ -1,7 +1,7 @@
 {
   "target": "x86_64-unknown-linux-gnu",
   "compiler": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
-  "cargoLockSha256": "331099452b1947a055ea2cc2a26c43c074ce65e0331af0dcd28cbb670b1fc98c",
+  "cargoLockSha256": "10df7652cf492b7a7a9935875ee4bd358c88c01d6b1b87886fa5ba6feedaaa7f",
   "packages": [
     {
       "name": "adler2",

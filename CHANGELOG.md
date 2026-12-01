@@ -6,6 +6,50 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.1] - 2026-12-01
+
+First release candidate for 0.7.0. 0.6.0 was never published, so 0.7.0 also
+ships everything listed under 0.6.0-rc.1 and 0.6.0-rc.2 below.
+
+### Added
+- An **expiring-credit pacing planner**, configurable **alert thresholds**, and
+  7- and 30-day **model and project breakdowns** on the Usage log.
+- Antigravity local session logs are read incrementally, with Gemini model and
+  project breakdowns. Antigravity rows stay off usage channels and the phone.
+
+### Changed
+- Cloud sessions: the forwarder installed by the setup script keeps only the
+  accounting fields of each model request before anything leaves the cloud VM.
+  Earlier forwarders sent the whole telemetry payload and left the filtering to
+  the relay. **Copy the setup script from Settings again** and replace the one
+  in your Claude cloud environment.
+- When a different account signs in, local session log lines that were not yet
+  read are skipped rather than credited to the new account, because they could
+  belong to either one.
+- Grok and OpenRouter prepaid balances no longer suggest a daily spend to use
+  them up by the end of the usage period, since prepaid credit doesn't expire
+  then.
+- Hashes of pruned request keys now expire after 120 days, so the database
+  stays bounded. After that, a day accepts no further late requests.
+- The Usage log updates once each refresh finishes and keeps its rows on screen
+  instead of blanking while Claude Code is active.
+- Hardening across collectors, the relay, SQLite durability, accessibility and
+  the macOS release scripts. The Mac build now staples the app, with retries,
+  before building the DMG around it.
+
+### Fixed
+- With Antigravity and local session logs both on, a refresh launched `agy` up
+  to four times. It now confirms the account once.
+- On Windows, a hidden `agy` process could be left running when Antigravity
+  didn't report its quota.
+- Usage shared by other computers is refused if its time is more than a day
+  ahead or its amounts are implausibly large. At most 32 announced computers
+  are kept, and computers silent for 30 days are forgotten.
+- Copy CSV prefixes cells that a spreadsheet would read as formulas.
+- Automatic Claude pings are sent only when the signed-in CLI account is the
+  one that consented.
+- Patched the RustSec advisories that failed the dependency check.
+
 ## [0.6.0-rc.2] - 2026-11-24
 
 Second release candidate for 0.6.0: adds Antigravity quota and local transcript
@@ -202,7 +246,8 @@ First public release. Targets Windows x64 and Apple Silicon macOS.
 - Android, encrypted mobile sync and the relay are experimental and are not part
   of this release.
 
-[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.6.0-rc.2...HEAD
+[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.1...HEAD
+[0.7.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.1
 [0.6.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.6.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.4-rc.2...v0.6.0-rc.1
 [0.5.4-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.5.4-rc.1...v0.5.4-rc.2
