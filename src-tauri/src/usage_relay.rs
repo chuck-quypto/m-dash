@@ -314,6 +314,19 @@ fn announcement(device: &Device, origin: &str, now: i64) -> Value {
         "input":0,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":null,"costMicros":null,"origin":origin})
 }
 
+/// Largest token count accepted for one field of one shared request. Real requests are far
+/// smaller; the cap keeps sums over a channel's rows well inside i64.
+const MAX_TOKENS: i64 = 1_000_000_000;
+/// Largest API-priced cost accepted for one shared request: $1,000,000 in micro-dollars.
+const MAX_COST_MICROS: i64 = 1_000_000_000_000;
+
+/// A shared row's time, refused when it is negative or more than a day ahead of this computer's
+/// clock, so a row can never sit beyond the retention horizon.
+fn plausible_time(value: &Value) -> Option<i64> {
+    let latest = crate::collector::now() as i64 + 86_400;
+    value.as_i64().filter(|at| (0..=latest).contains(at))
+}
+
 /// Parses another computer's announcement.
 pub fn announced(row: &Value, device: &str) -> Option<Announced> {
     let origin = row["origin"]
@@ -330,7 +343,7 @@ pub fn announced(row: &Value, device: &str) -> Option<Announced> {
         origin: origin.to_owned(),
         name: text("model", 64)?,
         details: text("querySource", 128).unwrap_or_default(),
-        at: row["at"].as_i64()?,
+        at: plausible_time(&row["at"])?,
     })
 }
 
@@ -342,7 +355,11 @@ pub fn unwire(row: &Value, device: &str) -> Option<(i64, crate::usage::Keyed)> {
             .filter(|value| !value.is_empty() && value.encode_utf16().count() <= 300)
             .map(str::to_owned)
     };
-    let amount = |name: &str| row[name].as_i64().filter(|value| *value >= 0);
+    let amount = |name: &str| {
+        row[name]
+            .as_i64()
+            .filter(|value| (0..=MAX_TOKENS).contains(value))
+    };
     let origin = row["origin"].as_str()?;
     if origin == device || row["account"] == DEVICE_ACCOUNT {
         return None;
@@ -357,7 +374,7 @@ pub fn unwire(row: &Value, device: &str) -> Option<(i64, crate::usage::Keyed)> {
         (
             text("account")?,
             text("key")?,
-            amount("at")?,
+            plausible_time(&row["at"])?,
             crate::usage::Request {
                 surface,
                 project: None,
@@ -371,7 +388,9 @@ pub fn unwire(row: &Value, device: &str) -> Option<(i64, crate::usage::Keyed)> {
                 cache_read: amount("cacheRead")?,
                 cache_write: amount("cacheWrite")?,
                 reasoning: amount("reasoning"),
-                cost_micros: amount("costMicros"),
+                cost_micros: row["costMicros"]
+                    .as_i64()
+                    .filter(|value| (0..=MAX_COST_MICROS).contains(value)),
             },
         ),
     ))
@@ -812,7 +831,23 @@ mod tests {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 let (headers, body) = received.try_recv().unwrap();
-                assert_eq!(body, r#"{"resourceLogs":[]}"#);
+                // Only accounting attributes of the api_request record reach the relay.
+                let sent: Value = serde_json::from_str(&body).unwrap();
+                let records = &sent["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+                assert_eq!(records.as_array().unwrap().len(), 1);
+                assert!(body.contains("req1") && body.contains("input_tokens"));
+                for private in [
+                    "private",
+                    "person@",
+                    "user.email",
+                    "host.name",
+                    "user_prompt",
+                ] {
+                    assert!(
+                        !body.contains(private),
+                        "{private} reached the relay: {body}"
+                    );
+                }
                 assert_eq!(headers["content-type"], "application/json");
                 assert!(!headers.contains_key("authorization"));
                 assert!(!headers.contains_key("x-collector-key"));
@@ -911,6 +946,15 @@ mod tests {
         assert_eq!(unwire(&row, "mine").unwrap().1 .3.surface, "cloud");
         row["input"] = json!(-1);
         assert!(unwire(&row, "mine").is_none());
+        // Amounts that could overflow sums and times beyond the retention horizon are refused.
+        row["input"] = json!(MAX_TOKENS + 1);
+        assert!(unwire(&row, "mine").is_none());
+        row["input"] = json!(1);
+        row["at"] = json!(crate::collector::now() as i64 + 2 * 86_400);
+        assert!(unwire(&row, "mine").is_none());
+        row["at"] = json!(10);
+        row["costMicros"] = json!(i64::MAX);
+        assert_eq!(unwire(&row, "mine").unwrap().1 .3.cost_micros, None);
     }
 
     #[test]

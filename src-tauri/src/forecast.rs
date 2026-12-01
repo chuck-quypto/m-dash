@@ -97,7 +97,8 @@ fn resources(snapshot: &Value) -> Vec<Resource> {
             unit: "USD",
             remaining,
             consumed,
-            resets_at: period_end,
+            // Prepaid credit does not expire at the usage period end.
+            resets_at: None,
             window_id: None,
             duration_seconds: None,
             blocked: false,
@@ -110,7 +111,8 @@ fn resources(snapshot: &Value) -> Vec<Resource> {
             unit: "USD",
             remaining: cents / 100.,
             consumed: -cents / 100.,
-            resets_at: period_end,
+            // Prepaid credit does not expire at the usage period end.
+            resets_at: None,
             window_id: None,
             duration_seconds: None,
             blocked: false,
@@ -467,7 +469,8 @@ mod tests {
             at,
         );
         assert_eq!(dollars[0]["unit"], "USD");
-        assert_eq!(dollars[0]["targetPerDay"], 12.5);
+        // The usage period end is not a deadline for prepaid credit.
+        assert!(dollars[0]["targetPerDay"].is_null());
     }
 
     #[test]

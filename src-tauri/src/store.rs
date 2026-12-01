@@ -10,6 +10,33 @@ pub const LEDGER_DAYS: [u64; 3] = [7, 28, 90];
 
 pub struct Store(Connection);
 
+/// Days a pruned request's digest is kept to recognize a late copy of it.
+const KEY_DAYS: u64 = 120;
+
+/// One quoted CSV text cell. Shared usage rows can carry text from other computers, so a value
+/// a spreadsheet would read as a formula is prefixed with an apostrophe, and line breaks and
+/// tabs become spaces.
+fn csv_text(value: &str) -> String {
+    let flat: String = value
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let risky = flat
+        .trim_start()
+        .starts_with(['=', '+', '-', '@', '|', '%']);
+    format!(
+        "\"{}{}\"",
+        if risky { "'" } else { "" },
+        flat.replace('"', "\"\"")
+    )
+}
+
 /// Where a usage row ran, as the ledger and usage list name it: this computer's surface, "cloud",
 /// or "other:<surface>" with "@<name>" once the sending computer has announced its name.
 const WHERE: &str = "CASE WHEN source='relay' AND surface!='cloud' THEN 'other:'||surface||COALESCE('@'||(SELECT name FROM devices WHERE devices.origin=usage_events.origin),'') ELSE surface END";
@@ -494,12 +521,14 @@ impl Store {
     /// Bounds long-running history: drops raw forecast readings and idle Claude sessions after
     /// 30 days, folds Claude request identifiers older than 35 whole UTC days into daily totals,
     /// folds per-request usage older than 90 whole UTC days into daily rollups, and keeps
-    /// per-window allowance readings and limit events for 400 days.
+    /// per-window allowance readings and limit events for 400 days, and stops accepting late
+    /// requests for days older than 120.
     pub fn prune(&mut self, now: u64) -> Result<(), String> {
         let horizon = now.saturating_sub(30 * DAY) as i64;
         let request_cutoff = (now.saturating_sub(35 * DAY) / DAY * DAY) as i64;
         let usage_cutoff = (now.saturating_sub(90 * DAY) / DAY * DAY) as i64;
         let limit_cutoff = now.saturating_sub(400 * DAY) as i64;
+        let key_cutoff = (now.saturating_sub(KEY_DAYS * DAY) / DAY * DAY) as i64;
         let transaction = self
             .0
             .transaction()
@@ -545,6 +574,15 @@ impl Store {
                 .execute(sql, [value])
                 .map_err(|_| "Cannot prune usage history.")?;
         }
+        // After the rollup, so requests being folded in this pass still count.
+        // No import, feed or relay delivers requests this old, so a day past the horizon stops
+        // accepting late requests and its digests are dropped. Replays stay excluded.
+        transaction
+            .execute_batch(&format!(
+                "UPDATE pruned_days SET keys_known=0 WHERE keys_known=1 AND day<date({key_cutoff},'unixepoch');
+                DELETE FROM pruned_keys WHERE day<date({key_cutoff},'unixepoch');"
+            ))
+            .map_err(|_| "Cannot expire pruned request accounting.")?;
         transaction
             .commit()
             .map_err(|_| "Cannot finish pruning usage history.".into())
@@ -707,10 +745,33 @@ impl Store {
             .0
             .transaction()
             .map_err(|_| "Cannot begin saving local session usage.")?;
-        for (key, at, request) in &scan.requests {
+        // Logs name no account. When the signed-in account differs from the one that read the
+        // previous batch, unread lines may belong to either, so only the read positions advance.
+        let owner_key = format!("log-account:{provider}");
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                [&owner_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "Cannot read the local session log account.")?;
+        let switched = owner.is_some_and(|owner| owner != account);
+        transaction
+            .execute(
+                "INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![owner_key, account],
+            )
+            .map_err(|_| "Cannot save the local session log account.")?;
+        let (requests, readings) = if switched {
+            (&[][..], &[][..])
+        } else {
+            (&scan.requests[..], &scan.readings[..])
+        };
+        for (key, at, request) in requests {
             insert_usage(&transaction, account, provider, key, *at, request)?;
         }
-        for (window, at, used, reset) in &scan.readings {
+        for (window, at, used, reset) in readings {
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO limit_readings VALUES (?1,?2,?3,?4,?5)",
@@ -724,7 +785,7 @@ impl Store {
             transaction.execute("INSERT INTO log_cursors VALUES (?1,?2,?3,?4) ON CONFLICT(provider,path) DO UPDATE SET offset=excluded.offset,state=excluded.state",
                 params![provider, crate::local_logs::cursor_key(path), cursor.offset as i64, state]).map_err(|_| "Cannot save local log positions.")?;
         }
-        if !scan.requests.is_empty() && crate::local_logs::Kind::is_antigravity_source(provider) {
+        if !requests.is_empty() && crate::local_logs::Kind::is_antigravity_source(provider) {
             Self::refresh_antigravity_usage(&transaction, account)?;
         }
         transaction
@@ -1101,12 +1162,7 @@ impl Store {
             let mut text = String::from(
                 "time_utc,where,model,purpose,input,output,cache_read,cache_write,api_price_usd\n",
             );
-            let quote = |value: &Value| {
-                format!(
-                    "\"{}\"",
-                    value.as_str().unwrap_or_default().replace('"', "\"\"")
-                )
-            };
+            let quote = |value: &Value| csv_text(value.as_str().unwrap_or_default());
             for row in &rows {
                 let time = time::OffsetDateTime::from_unix_timestamp(
                     row["at"].as_i64().unwrap_or_default(),
@@ -1326,6 +1382,16 @@ impl Store {
                 )
                 .map_err(error)?;
         }
+        if !devices.is_empty() {
+            // Announcements repeat daily. Forget computers silent for 30 days before the newest
+            // announcement and keep at most 32, so a channel member cannot grow this table.
+            transaction
+                .execute_batch(
+                    "DELETE FROM devices WHERE announced_at<(SELECT MAX(announced_at) FROM devices)-2592000
+                    OR origin NOT IN (SELECT origin FROM devices ORDER BY announced_at DESC, origin LIMIT 32)",
+                )
+                .map_err(error)?;
+        }
         state["seq"] = json!(through);
         Self::save_relay_state(&transaction, channel, &state)?;
         transaction
@@ -1389,6 +1455,14 @@ fn migrate_pruned_days(db: &mut Connection) -> rusqlite::Result<()> {
                     SELECT 1 FROM pruned_days WHERE ledger='tokens' AND account=excluded.account AND day=excluded.day);
             PRAGMA user_version=1;")?;
     }
+    if version < 2 {
+        // Digests gain their UTC day so they can expire. Earlier digests take the newest day
+        // that kept keys, which bounds every day they could belong to.
+        tx.execute_batch("ALTER TABLE pruned_keys ADD COLUMN day TEXT;
+            UPDATE pruned_keys SET day=COALESCE((SELECT MAX(day) FROM pruned_days WHERE keys_known=1),date('now'));
+            CREATE INDEX pruned_keys_day ON pruned_keys(day);
+            PRAGMA user_version=2;")?;
+    }
     tx.commit()
 }
 
@@ -1409,14 +1483,14 @@ fn remember_pruned_keys(
     let mut query = db.prepare("SELECT 'tokens',account,request,date(occurred_at,'unixepoch') FROM claude_requests WHERE occurred_at<?1
         UNION ALL SELECT 'usage',account,key,date(occurred_at,'unixepoch') FROM usage_events WHERE occurred_at<?2")?;
     let mut rows = query.query(params![tokens_before, usage_before])?;
-    let mut key = db.prepare("INSERT OR IGNORE INTO pruned_keys VALUES (?1)")?;
+    let mut key = db.prepare("INSERT OR IGNORE INTO pruned_keys (digest,day) VALUES (?1,?2)")?;
     let mut day = db.prepare("INSERT OR IGNORE INTO pruned_days VALUES (?1,?2,?3,1)")?;
     while let Some(row) = rows.next()? {
         let ledger: String = row.get(0)?;
         let account: String = row.get(1)?;
         let request: String = row.get(2)?;
         let date: String = row.get(3)?;
-        key.execute([pruned_key(&ledger, &account, &request)])?;
+        key.execute(params![pruned_key(&ledger, &account, &request), date])?;
         day.execute(params![ledger, account, date])?;
     }
     Ok(())
@@ -2360,6 +2434,32 @@ mod tests {
     }
 
     #[test]
+    fn announced_computers_are_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
+        let device = |i: i64, at: i64| crate::usage_relay::Announced {
+            origin: format!("{i:0>43}"),
+            name: format!("Computer {i}"),
+            details: String::new(),
+            at,
+        };
+        let old = [device(0, 1_000)];
+        store.ingest_relay("chan", &[], &[], &old, 1).unwrap();
+        let many: Vec<_> = (1..=40).map(|i| device(i, 40 * 86_400 + i)).collect();
+        store.ingest_relay("chan", &[], &[], &many, 2).unwrap();
+        let origins: Vec<String> = store
+            .0
+            .prepare("SELECT origin FROM devices ORDER BY announced_at")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(origins.len(), 32);
+        assert_eq!(origins[0], format!("{:0>43}", 9));
+    }
+
+    #[test]
     fn failed_download_rolls_back_rows_and_cursor_until_retry() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("usage.sqlite")).unwrap();
@@ -2769,6 +2869,16 @@ mod tests {
     }
 
     #[test]
+    fn csv_cells_cannot_become_spreadsheet_formulas() {
+        assert_eq!(csv_text("claude-opus-5-5"), "\"claude-opus-5-5\"");
+        assert_eq!(csv_text("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_text(" +1"), "\"' +1\"");
+        assert_eq!(csv_text("@sum"), "\"'@sum\"");
+        assert_eq!(csv_text("a\r\nb\tc"), "\"a  b c\"");
+        assert_eq!(csv_text("\n=1"), "\"' =1\"");
+    }
+
+    #[test]
     fn ledger_range_is_saved_and_limited_to_offered_choices() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("usage.sqlite");
@@ -3092,6 +3202,46 @@ mod tests {
             "SELECT requests,input,output FROM usage_daily WHERE account=?1 AND day='1970-01-01'",
             [account], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
         assert_eq!(rollup, (3, 30, 15));
+
+        // Past the key horizon the digests go and the day refuses every late or replayed copy.
+        let mut store = store;
+        let digests = |store: &Store| {
+            store
+                .0
+                .query_row("SELECT COUNT(*) FROM pruned_keys", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert!(digests(&store) > 0);
+        store.prune(KEY_DAYS * DAY + 2 * DAY).unwrap();
+        assert_eq!(digests(&store), 0);
+        for key in ["first", "late", "later"] {
+            store
+                .ingest_claude_telemetry(event(key), KEY_DAYS * DAY + 2 * DAY)
+                .unwrap();
+            assert_tokens(&store, 45);
+        }
+    }
+
+    #[test]
+    fn earlier_digests_take_a_day_so_they_can_expire() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        drop(Store::open(&path).unwrap());
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("DROP INDEX pruned_keys_day; CREATE TABLE old_keys (digest BLOB PRIMARY KEY) WITHOUT ROWID;
+                INSERT INTO old_keys VALUES (x'01'); DROP TABLE pruned_keys; ALTER TABLE old_keys RENAME TO pruned_keys;
+                INSERT INTO pruned_days VALUES ('usage','a','1970-01-03',1),('usage','a','1970-01-05',1);
+                PRAGMA user_version=1;").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let day: String = store
+            .0
+            .query_row("SELECT day FROM pruned_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(day, "1970-01-05");
     }
 
     #[test]

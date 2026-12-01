@@ -3,6 +3,18 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { once } = require("node:events");
 
+const attr = (key, value) => ({ key, value: { stringValue: value } });
+// One accounting record carrying fields that must not leave the VM, and one prompt event.
+const payload = { resourceLogs: [{
+  resource: { attributes: [attr("service.name", "claude-code"), attr("host.name", "private-host")] },
+  scopeLogs: [{ logRecords: [
+    { attributes: [attr("event.name", "api_request"), attr("request_id", "req1"),
+      attr("user.account_uuid", "a"), attr("organization.id", "o"), attr("user.email", "person@example.com"),
+      attr("input_tokens", "10"), attr("prompt", "private prompt")] },
+    { attributes: [attr("event.name", "user_prompt"), attr("prompt", "private prompt")] },
+  ] }],
+}] };
+
 async function main() {
   const directory = path.join(process.env.HOME, ".claude");
   const settings = require(path.join(directory, "settings.json"));
@@ -26,7 +38,7 @@ async function main() {
       }
     }
     const response = await fetch(endpoint, {
-      method: "POST", headers, body: '{"resourceLogs":[]}', redirect: "error",
+      method: "POST", headers, body: JSON.stringify(payload), redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
     assert.equal(response.status, 200);

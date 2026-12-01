@@ -16,18 +16,20 @@ function fields(value, keys) {if(!value || Array.isArray(value) || typeof value!
 const USAGE_KEYS=['provider','account','key','at','surface','model','effort','speed','querySource','agent','input','output','cacheRead','cacheWrite','reasoning','costMicros','origin'];
 const text=(value,max=128)=>typeof value==='string' && value.length>0 && value.length<=max && value.isWellFormed()?value:null;
 const label=(value,max)=>value===null || text(value,max)!==null;
-const amount=value=>Number.isSafeInteger(value) && value>=0;
-function usageRow(row) {
+const amount=(value,max=1e9)=>Number.isSafeInteger(value) && value>=0 && value<=max;
+// Bounds keep channel sums inside 64-bit integers and every row inside the retention horizon.
+function usageRow(row, now) {
  fields(row,[...USAGE_KEYS]);
- if(!['claude','codex'].includes(row.provider)||!label(row.account,300)||row.account===null||!label(row.key,300)||row.key===null||!amount(row.at)||!label(row.surface,64)||row.surface===null)throw 400;
+ if(!['claude','codex'].includes(row.provider)||!label(row.account,300)||row.account===null||!label(row.key,300)||row.key===null||!amount(row.at,now+86400)||!label(row.surface,64)||row.surface===null)throw 400;
  for(const name of ['model','effort','speed','querySource','agent'])if(!label(row[name]))throw 400;
  for(const name of ['input','output','cacheRead','cacheWrite'])if(!amount(row[name]))throw 400;
- for(const name of ['reasoning','costMicros'])if(row[name]!==null && !amount(row[name]))throw 400;
+ if(row.reasoning!==null && !amount(row.reasoning))throw 400;
+ if(row.costMicros!==null && !amount(row.costMicros,1e12))throw 400;
  if(row.origin!=='cloud' && !token(row.origin))throw 400;
  return row;
 }
 const attribute=(attrs,name)=>{const value=(Array.isArray(attrs)?attrs:[]).find(a=>a?.key===name)?.value;return value?.stringValue ?? value?.intValue ?? value?.doubleValue ?? null;};
-const count=value=>{const n=typeof value==='string'?Number(value):value;return Number.isSafeInteger(n) && n>=0?n:null;};
+const count=(value,max=1e9)=>{const n=typeof value==='string'?Number(value):value;return Number.isSafeInteger(n) && n>=0 && n<=max?n:null;};
 // Keeps only api_request accounting attributes; prompts, tool data and identity fields such as email are dropped here.
 function otlpRows(payload, now) {
  const rows=[];
@@ -40,7 +42,7 @@ function otlpRows(payload, now) {
    const at=Math.floor(Date.parse(attribute(a,'event.timestamp'))/1000);
    const tokens=['input_tokens','output_tokens','cache_read_tokens','cache_creation_tokens'].map(name=>count(attribute(a,name)));
    if(!account||!org||!request||!Number.isSafeInteger(at)||at<0||at>now+300||tokens.includes(null))continue;
-   const usd=Number(attribute(a,'cost_usd'));const micros=count(attribute(a,'cost_usd_micros')) ?? (Number.isFinite(usd) && usd>=0 && usd<1e9?Math.round(usd*1e6):null);
+   const usd=Number(attribute(a,'cost_usd'));const micros=count(attribute(a,'cost_usd_micros'),1e12) ?? (Number.isFinite(usd) && usd>=0 && usd<1e6?Math.round(usd*1e6):null);
    rows.push({provider:'claude',account:'claude:'+JSON.stringify([account,org]),key:'claude:'+request,at,surface:'cloud',model:text(attribute(a,'model')),effort:text(attribute(a,'effort')),speed:text(attribute(a,'speed')),
     querySource:text(attribute(a,'query_source')),agent:text(attribute(a,'agent_id')),input:tokens[0],output:tokens[1],cacheRead:tokens[2],cacheWrite:tokens[3],reasoning:null,costMicros:micros,origin:'cloud'});
   }
@@ -93,7 +95,7 @@ async function usage(request, env, url, now) {
  if(request.method==='POST' && rows) {
   if(authHash!==channel.ingest_hash)return reply(401);
   const b=await body(request);fields(b,['rows']);if(!Array.isArray(b.rows)||b.rows.length>200)throw 400;
-  await storeRows(env,id,b.rows.map(usageRow),now);
+  await storeRows(env,id,b.rows.map(row=>usageRow(row,now)),now);
   return reply(200,{});
  }
  if(authHash!==channel.read_hash)return reply(401);

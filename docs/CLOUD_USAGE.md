@@ -192,9 +192,14 @@ running don't change.
 
 The setup script installs a loopback forwarder in the cloud VM. A Claude
 `SessionStart` hook starts it for each session, including sessions restored
-from a cached environment image. Claude sends logs to the forwarder. It sends
-the payload to your channel in a new request and leaves exporter credentials
-inside the VM. The setup script preserves existing authenticated exporter
+from a cached environment image. Claude sends logs to the forwarder. It keeps
+only the accounting fields of each model request (account and organization
+identifiers, request identifier, time, model, effort, purpose, token counts and
+API-priced cost) and sends those to your channel in a new request. Prompts,
+tool data, email addresses and exporter credentials stay inside the VM. If you
+copied the setup script from m-dash 0.6.0 or earlier, copy it again from
+Settings and replace the old one, because older forwarders sent the whole
+payload and left the filtering to the relay. The setup script preserves existing authenticated exporter
 settings and reports a conflict if it finds them.
 
 ## 5. Check that it works

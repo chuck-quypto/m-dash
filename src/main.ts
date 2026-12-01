@@ -131,9 +131,10 @@ let breakdowns: Breakdowns | null = null;
 let breakdownError: string | null = null;
 let breakdownRequest = 0;
 
-async function loadBreakdowns() {
+// `keep` leaves the current breakdowns on screen while a background refresh replaces them.
+async function loadBreakdowns(keep = false) {
   const request = ++breakdownRequest;
-  breakdowns = null;
+  if (!keep) breakdowns = null;
   breakdownError = null;
   try {
     const data = await invoke<Breakdowns>('usage_breakdowns', { days: breakdownDays });
@@ -147,6 +148,11 @@ function reloadUsage() {
   usageError = null;
   void loadUsage();
   void loadBreakdowns();
+}
+// After a refresh finishes, update the open Usage log without blanking it.
+function refreshUsage() {
+  void loadUsage();
+  void loadBreakdowns(true);
 }
 const ledgerProviders = (): LedgerProvider[] => (['codex', 'claude', 'antigravity'] as const).filter(provider => state.settings.providers[provider]);
 function currentUsageFilter() {
@@ -602,7 +608,7 @@ async function setupOpenRouter(connect: boolean) {
 }
 async function refresh() {
   state.refreshing = true; render('refresh');
-  try { state = await invoke<Dashboard>('refresh_dashboard'); appError = ''; }
+  try { state = await invoke<Dashboard>('refresh_dashboard'); appError = ''; if (page === 'usage') refreshUsage(); }
   catch { state.refreshing = false; appError = collectorUnavailable; }
   render('refresh');
 }
@@ -617,7 +623,14 @@ async function start() {
     render(); return;
   }
   try {
-    await listen<Dashboard>('dashboard-updated', event => { state = event.payload; appError = ''; if (page === 'usage') reloadUsage(); renderReadings(); });
+    // Updates arrive many times per refresh and with each Claude feed post. The Usage log
+    // queries again once, when a refresh finishes.
+    await listen<Dashboard>('dashboard-updated', event => {
+      const finished = state.refreshing && !event.payload.refreshing;
+      state = event.payload; appError = '';
+      if (page === 'usage' && finished) refreshUsage();
+      renderReadings();
+    });
     appVersion = await getVersion().catch(() => '');
     state = await invoke<Dashboard>('get_dashboard');
     appError = '';

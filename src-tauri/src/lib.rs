@@ -765,8 +765,19 @@ async fn maybe_ping_claude(
                 return Ok(());
             }
         };
-        // Another Claude session may have started a window during preflight.
-        let mut latest = claude::read_usage_cache()?;
+        // Another Claude session may have started a window during preflight. Reading the cache
+        // against the checked sign-in ties the consented account to the CLI that sends the ping.
+        let mut latest = match claude::read_usage_cache_for(&prepared.status) {
+            Ok(latest) => latest,
+            Err(message) => {
+                let mut candidate = inner.ping.clone();
+                candidate.defer(&message);
+                inner.store.save_claude_ping(&candidate)?;
+                inner.ping = candidate;
+                inner.dashboard.claude_ping = inner.ping.status();
+                return Ok(());
+            }
+        };
         if latest["quotaFetchedAtMs"].as_u64() < snapshot["quotaFetchedAtMs"].as_u64() {
             return Ok(());
         }
@@ -1061,33 +1072,53 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
     let antigravity_log_account = antigravity_reading
         .as_ref()
         .and_then(|snapshot| snapshot["accountId"].as_str());
-    for (kind, account) in [
-        (Kind::Codex, codex_log_account.as_deref()),
-        (Kind::Claude, claude_log_account),
-        (Kind::AntigravityCli, antigravity_log_account),
-        (Kind::Antigravity, antigravity_log_account),
-        (Kind::AntigravityIde, antigravity_log_account),
+    read_local_logs(
+        &state,
+        Kind::Codex,
+        log_scan_generation,
+        codex_log_account.as_deref(),
+        || local_logs::root(Kind::Codex),
+        collector::current_codex_limits(),
+    )
+    .await;
+    read_local_logs(
+        &state,
+        Kind::Claude,
+        log_scan_generation,
+        claude_log_account,
+        || local_logs::root(Kind::Claude),
+        async {
+            match claude::current_account_id().await {
+                Some(id) => Ok(serde_json::json!({"accountId": id})),
+                None => Err("Could not confirm the current Claude account.".into()),
+            }
+        },
+    )
+    .await;
+    // The three Antigravity log folders share one account: scan them all, then confirm once.
+    let mut antigravity_scans = Vec::new();
+    for kind in [
+        Kind::AntigravityCli,
+        Kind::Antigravity,
+        Kind::AntigravityIde,
     ] {
-        read_local_logs(
+        if let Some(scan) = scan_local_logs(
             &state,
             kind,
             log_scan_generation,
-            account,
+            antigravity_log_account,
             || local_logs::root(kind),
-            async {
-                match kind {
-                    Kind::Codex => collector::current_codex_limits().await,
-                    Kind::Claude => match claude::current_account_id().await {
-                        Some(id) => Ok(serde_json::json!({"accountId": id})),
-                        None => Err("Could not confirm the current Claude account.".into()),
-                    },
-                    Kind::AntigravityCli | Kind::Antigravity | Kind::AntigravityIde => {
-                        antigravity::collect().await
-                    }
-                }
-            },
         )
-        .await;
+        .await
+        {
+            antigravity_scans.push((kind, scan));
+        }
+    }
+    if !antigravity_scans.is_empty() {
+        let current = antigravity::collect().await;
+        for (kind, scan) in antigravity_scans {
+            credit_local_logs(&state, kind, log_scan_generation, scan, &current);
+        }
     }
     if let Ok(mut inner) = state.0.lock() {
         if let Some(mut snapshot) = inner.dashboard.antigravity.clone() {
@@ -1328,6 +1359,53 @@ fn refreshed_account(result: &Result<serde_json::Value, String>) -> Option<Strin
 }
 
 /// Best-effort: an unreadable log leaves its saved position and is retried on the next pass.
+/// Reads new session-log lines for `kind` while the confirmed account still owns the scan.
+async fn scan_local_logs(
+    state: &AppState,
+    kind: Kind,
+    generation: u64,
+    confirmed: Option<&str>,
+    root: impl FnOnce() -> Option<PathBuf>,
+) -> Option<(String, local_logs::Scan)> {
+    let (account, cursors) = {
+        let inner = state.0.lock().ok()?;
+        let account = inner.local_log_account(kind, generation, confirmed)?;
+        (
+            account.to_owned(),
+            inner.store.log_cursors(kind.source()).ok()?,
+        )
+    };
+    let root = root()?;
+    let now = collector::now();
+    let scan =
+        tauri::async_runtime::spawn_blocking(move || local_logs::scan(kind, &root, &cursors, now))
+            .await
+            .ok()?;
+    let owned = state.0.lock().is_ok_and(|inner| {
+        inner
+            .local_log_account(kind, generation, confirmed)
+            .is_some()
+    });
+    (!scan.cursors.is_empty() && owned).then_some((account, scan))
+}
+
+/// Credits a scan when the provider reported the same account after it as before it.
+fn credit_local_logs(
+    state: &AppState,
+    kind: Kind,
+    generation: u64,
+    (account, scan): (String, local_logs::Scan),
+    current: &Result<serde_json::Value, String>,
+) {
+    let confirmed = current
+        .as_ref()
+        .ok()
+        .and_then(|snapshot| snapshot["accountId"].as_str());
+    if let Ok(mut inner) = state.0.lock() {
+        let _ = inner.finish_log_scan(kind, &account, generation, confirmed, scan);
+    }
+}
+
 async fn read_local_logs(
     state: &AppState,
     kind: Kind,
@@ -1336,40 +1414,12 @@ async fn read_local_logs(
     root: impl FnOnce() -> Option<PathBuf>,
     recheck: impl std::future::Future<Output = Result<serde_json::Value, String>>,
 ) {
-    let prepared = (|| {
-        let inner = state.0.lock().ok()?;
-        let account = inner.local_log_account(kind, generation, confirmed)?;
-        Some((account, inner.store.log_cursors(kind.source()).ok()?))
-    })();
-    let Some((account, cursors)) = prepared else {
+    let Some(scan) = scan_local_logs(state, kind, generation, confirmed, root).await else {
         return;
     };
-    let Some(root) = root() else { return };
-    let now = collector::now();
-    let Ok(scan) =
-        tauri::async_runtime::spawn_blocking(move || local_logs::scan(kind, &root, &cursors, now))
-            .await
-    else {
-        return;
-    };
-    if scan.cursors.is_empty()
-        || !state.0.lock().is_ok_and(|inner| {
-            inner
-                .local_log_account(kind, generation, confirmed)
-                .is_some()
-        })
-    {
-        return;
-    }
     // The CLI sign-in can change while the blocking file read is in progress.
     let current = recheck.await;
-    let confirmed = current
-        .as_ref()
-        .ok()
-        .and_then(|snapshot| snapshot["accountId"].as_str());
-    if let Ok(mut inner) = state.0.lock() {
-        let _ = inner.finish_log_scan(kind, account, generation, confirmed, scan);
-    }
+    credit_local_logs(state, kind, generation, scan, &current);
 }
 
 pub fn run() {
@@ -1856,10 +1906,21 @@ mod log_consent_tests {
             assert_eq!(rows(b), saved_b);
             assert_eq!(positions(), cursors);
         }
+        // Lines pending at the switch may be either account's: positions advance, nothing is
+        // credited. Lines written once b owns the logs are b's.
+        scan_as_b(Ok(reading_b.clone()));
+        assert_eq!(rows(a), saved_a);
+        assert_eq!(rows(b), saved_b);
+        let key = local_logs::cursor_key(&file.to_string_lossy());
+        assert_eq!(positions()[&key].offset, file.metadata().unwrap().len());
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        std::io::Write::write_all(&mut log, line("later-b").as_bytes()).unwrap();
         scan_as_b(Ok(reading_b.clone()));
         assert_eq!(rows(a), saved_a);
         assert_eq!(rows(b)["total"], 1);
-        let key = local_logs::cursor_key(&file.to_string_lossy());
         assert_eq!(positions()[&key].offset, file.metadata().unwrap().len());
     }
 }
