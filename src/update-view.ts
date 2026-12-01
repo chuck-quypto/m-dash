@@ -1,5 +1,15 @@
 const elementId = (node: ChildNode) => node instanceof Element ? node.id : undefined;
 
+// Whether the nodes from `start` up to `end` include a region that appears later in the update.
+function skipsLaterRegion(start: ChildNode | null, end: ChildNode, later: ChildNode[]) {
+  const ids = new Set(later.map(elementId).filter(Boolean));
+  for (let node = start; node && node !== end; node = node.nextSibling) {
+    const id = elementId(node);
+    if (id && ids.has(id)) return true;
+  }
+  return false;
+}
+
 // IDs anchor persistent regions when a refresh inserts or removes their preceding siblings.
 // Matched nodes stay connected, so the browser keeps focus, selection and dirty input values.
 function updateChildren(parent: Element, next: ParentNode) {
@@ -11,7 +21,8 @@ function updateChildren(parent: Element, next: ParentNode) {
       old.remove();
     }
   }
-  for (const incoming of Array.from(next.childNodes)) {
+  const incomingNodes = Array.from(next.childNodes);
+  for (const [index, incoming] of incomingNodes.entries()) {
     const id = elementId(incoming);
     let match = current;
     if (id) {
@@ -21,8 +32,13 @@ function updateChildren(parent: Element, next: ParentNode) {
       parent.insertBefore(incoming, current);
       continue;
     }
-    removeUntil(match);
-    current = match.nextSibling;
+    if (match !== current && skipsLaterRegion(current, match, incomingNodes.slice(index + 1))) {
+      // Reordered regions: move the match back instead of discarding regions still to come.
+      parent.insertBefore(match, current);
+    } else {
+      removeUntil(match);
+      current = match.nextSibling;
+    }
     if (match.isEqualNode(incoming)) continue;
     if (match instanceof Element && incoming instanceof Element) {
       // Updating options can close a native picker while the user is choosing a value.

@@ -31,6 +31,11 @@ pub fn read_usage_cache() -> Result<Value, String> {
     read_signed_in_cache(None)
 }
 
+/// Saved usage, refused unless it belongs to the sign-in that `claude auth status` reported.
+pub fn read_usage_cache_for(status: &Value) -> Result<Value, String> {
+    read_signed_in_cache(Some(status))
+}
+
 fn read_signed_in_cache(status: Option<&Value>) -> Result<Value, String> {
     let path = if let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") {
         std::path::PathBuf::from(directory).join(".claude.json")

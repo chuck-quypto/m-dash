@@ -36,6 +36,7 @@ jobs:
         run: |
           npm run build
           npm run mobile:build
+      - run: npm run frontend:test
       - run: npm run mobile:test
       - name: Relay tests
         working-directory: relay

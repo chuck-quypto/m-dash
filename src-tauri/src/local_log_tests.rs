@@ -162,9 +162,15 @@ fn failed_refresh_defers_local_rows_and_cursors_until_the_new_account_is_verifie
 
     let codex = || Ok(json!({"accountId":"codex-new"}));
     let claude = || Ok(json!({"accountId":"claude:new"}));
+    // The first batch read under a new account may hold either account's lines, so only the
+    // read positions advance. Lines appended after that belong to the new account.
     import(codex(), failed());
-    assert_eq!(counts(), [1, 1, 1, 0]);
+    assert_eq!(counts(), [1, 1, 0, 0]);
+    assert_ne!(cursors()[0], saved[0]);
     assert_eq!(cursors()[1], saved[1]);
+    import(codex(), claude());
+    assert_eq!(counts(), [1, 1, 0, 0]);
+    append(3);
     import(codex(), claude());
     import(codex(), claude());
     assert_eq!(counts(), [1, 1, 1, 1]);

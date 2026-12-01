@@ -269,10 +269,12 @@ fn spawn_agy(
         // `agy` only renders its interactive statusLine when attached to a console TTY.
         // Launch it in a hidden console via PowerShell and tear it down as soon as the
         // capture file is committed, so no window flashes and no `agy` process is orphaned.
+        // The 25-second loop ends before `collect`'s 30-second deadline kills PowerShell, so its
+        // `finally` block always gets to stop `agy`.
         let script = format!(
             "$p = Start-Process -FilePath {agy} -ArgumentList @('--settings', {cfg}) -WindowStyle Hidden -PassThru; \
              $sw = [System.Diagnostics.Stopwatch]::StartNew(); \
-             try {{ while ($sw.Elapsed.TotalSeconds -lt 30 -and -not (Test-Path -LiteralPath {out}) -and -not $p.HasExited) {{ Start-Sleep -Milliseconds 100 }} }} \
+             try {{ while ($sw.Elapsed.TotalSeconds -lt 25 -and -not (Test-Path -LiteralPath {out}) -and -not $p.HasExited) {{ Start-Sleep -Milliseconds 100 }} }} \
              finally {{ if ($p -and -not $p.HasExited) {{ try {{ $p.Kill(); $p.WaitForExit(2000) | Out-Null }} catch {{}} }} }}",
             agy = quote_ps(agy)?,
             cfg = quote_ps(settings_path)?,

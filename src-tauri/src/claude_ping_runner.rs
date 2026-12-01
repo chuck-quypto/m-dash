@@ -31,6 +31,9 @@ impl Drop for RunDirectory {
 pub struct Prepared {
     executable: PathBuf,
     directory: RunDirectory,
+    /// The sign-in that passed the subscription check. The ping is sent only after the saved
+    /// usage this sign-in matches names the consented account.
+    pub status: Value,
 }
 pub struct Run {
     child: Child,
@@ -74,9 +77,10 @@ impl Prepared {
     }
 
     pub async fn check(executable: PathBuf) -> Result<Self, String> {
-        let prepared = Self {
+        let mut prepared = Self {
             executable,
             directory: RunDirectory::create()?,
+            status: Value::Null,
         };
         let mut version = prepared
             .command()
@@ -120,6 +124,7 @@ impl Prepared {
         {
             return Err("Automatic pings require your own Claude Pro or Max subscription sign-in. No API-key fallback is used.".into());
         }
+        prepared.status = value;
         Ok(prepared)
     }
 

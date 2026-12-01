@@ -152,6 +152,17 @@ test('usage ingest rejects unpaired surrogates and preserves valid pairs',async 
  assert.deepEqual(rows.map(({seq,...stored})=>stored),[row]);
 });
 
+test('usage ingest refuses far-future times and amounts that could overflow sums',async t=>{
+ const {post,get}=await usageChannel(t);
+ const row=usageRow(token('d')), later=Math.floor(Date.now()/1000)+2*86400;
+ assert.equal((await post([{...row,at:later}])).status,400);
+ assert.equal((await post([{...row,input:1e9+1}])).status,400);
+ assert.equal((await post([{...row,reasoning:Number.MAX_SAFE_INTEGER}])).status,400);
+ assert.equal((await post([{...row,costMicros:1e12+1}])).status,400);
+ assert.deepEqual(await (await get(0)).json(),{rows:[]});
+ assert.equal((await post([{...row,input:1e9,costMicros:1e12}])).status,200);
+});
+
 test('cloud log ingest drops unpaired surrogates from accounting rows',async t=>{
  const {postLogs,get}=await usageChannel(t);
  const now=new Date().toISOString(),attr=(key,value)=>({key,value:{stringValue:value}});
