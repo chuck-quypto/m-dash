@@ -6,6 +6,11 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Remaining and used allowance percentages are whole numbers for every
+  provider on the dashboard, the compact strip and the tray tooltip. Antigravity
+  showed two decimals and the tray one.
+
 ## [0.7.0-rc.1] - 2026-12-01
 
 First release candidate for 0.7.0. 0.6.0 was never published, so 0.7.0 also

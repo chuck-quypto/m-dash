@@ -64,6 +64,26 @@ test('breakdowns switch rolling ranges, retain keyboard focus and ignore a late 
   assert.equal(document.querySelectorAll('#by-model th[scope="col"]').length, 10);
 });
 
+test('allowance percentages are whole numbers for every provider', async t => {
+  const { document } = await preview(t, window => {
+    const bridge = window.__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === 'get_dashboard') {
+        result.antigravity.windows[0].remainingPercent = 87.53;
+        result.claude.windows[0].remainingPercent = 45.4;
+        result.snapshot.windows[0].remainingPercent = 19.6;
+        result.snapshot.windows[0].usedPercent = 80.4;
+      }
+      return result;
+    };
+  });
+  const text = document.querySelector('main').textContent;
+  for (const shown of ['88% left', '45% left', '20% left', '80% used']) assert.ok(text.includes(shown), shown);
+  assert.doesNotMatch(text, /\d\.\d+% (left|used)/);
+});
+
 test('Antigravity shows local requests and Gemini model and project breakdowns', async t => {
   const { document, window } = await preview(t, window => {
     const bridge = window.__TAURI_INTERNALS__;

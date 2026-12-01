@@ -17,7 +17,8 @@ interface Allowance {
 }
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+// Allowance percentages are shown as whole numbers for every provider.
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const date = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const escape = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!));
