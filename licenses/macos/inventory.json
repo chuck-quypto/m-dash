@@ -1,6 +1,6 @@
 {
   "target": "aarch64-apple-darwin",
-  "cargoLockSha256": "10df7652cf492b7a7a9935875ee4bd358c88c01d6b1b87886fa5ba6feedaaa7f",
+  "cargoLockSha256": "a5e2bd2a6a333c30825a2174d437ae0a38fcc001040733ac3c271b7b918682e0",
   "packages": [
     {
       "name": "adler2",
@@ -4481,9 +4481,9 @@
     },
     {
       "name": "tokio",
-      "version": "1.53.2",
+      "version": "1.53.3",
       "license": "MIT",
-      "source": "https://crates.io/api/v1/crates/tokio/1.53.2/download",
+      "source": "https://crates.io/api/v1/crates/tokio/1.53.3/download",
       "repository": "https://github.com/tokio-rs/tokio",
       "notices": [
         {
