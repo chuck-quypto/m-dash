@@ -284,8 +284,8 @@ fn in_scope(window: &str, model: &str) -> bool {
     } else if window.contains("cowork") {
         false
     } else if let Some(family) = window.strip_prefix("seven_day_") {
-        // A model-scoped weekly window, such as seven_day_fable.
-        model.contains(family)
+        // A model-scoped weekly window, such as seven_day_fable; model ids use hyphens.
+        model.contains(&family.replace('_', "-"))
     } else {
         true
     }
@@ -915,6 +915,7 @@ mod tests {
         assert!(in_scope("seven_day_fable", "claude-fable-5-2"));
         assert!(!in_scope("seven_day_fable", "claude-opus-5-5"));
         assert!(in_scope("seven_day", "claude-fable-5-2"));
+        assert!(in_scope("seven_day_fable_mini", "claude-fable-mini-5-2"));
     }
 
     #[test]

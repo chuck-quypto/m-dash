@@ -23,8 +23,9 @@ pub async fn read_usage_response<R: AsyncBufRead + Unpin>(reader: &mut R) -> Res
             && response["response"]["rate_limits_available"] == false
             && response["response"]["subscription_type"].is_null()
         {
-            // Claude Code ends a subscription sign-in after a time limit (about 30 days).
-            return Err("Claude Code is signed out, so these allowances are out of date. Run claude auth login in a terminal, then press Refresh.".into());
+            // No subscription: the sign-in ended (Claude Code ends one after a time limit) or
+            // Claude Code uses an API key, which has no subscription allowances to read.
+            return Err("Claude Code is signed out of your Claude subscription, so these allowances are out of date. Run claude auth login in a terminal, then press Refresh.".into());
         }
         if response["subtype"] != "success" || response["response"]["rate_limits_available"] != true
         {
