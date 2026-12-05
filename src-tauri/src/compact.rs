@@ -395,7 +395,7 @@ pub fn tray_tooltip(rows: &[Allowance]) -> String {
     for row in rows {
         let value = row
             .remaining_percent
-            .map_or("—".into(), |value| format!("{value:.1}%"));
+            .map_or("—".into(), |value| format!("{value:.0}%"));
         let (marker, meaning) = match (row.status, row.alert, row.alert_reason) {
             ("stale" | "resetPending", _, _) => ("*", "saved"),
             (_, _, Some("restricted")) => ("!", "blocked"),
