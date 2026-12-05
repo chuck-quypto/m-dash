@@ -6,6 +6,10 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.2] - 2026-12-05
+
+Second release candidate for 0.7.0.
+
 ### Added
 - Claude per-model weekly limits (such as the weekly Fable limit that Claude's
   `/usage` shows) now appear beside the 5-hour and 7-day allowances.
@@ -262,7 +266,8 @@ First public release. Targets Windows x64 and Apple Silicon macOS.
 - Android, encrypted mobile sync and the relay are experimental and are not part
   of this release.
 
-[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.1...HEAD
+[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.2...HEAD
+[0.7.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.2
 [0.7.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.1
 [0.6.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.6.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.4-rc.2...v0.6.0-rc.1
