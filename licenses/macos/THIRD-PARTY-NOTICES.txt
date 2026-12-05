@@ -49415,8 +49415,8 @@ SOFTWARE.
 
 
 ==============================================================================
-tokio@1.53.2 (MIT)
-Source: https://crates.io/api/v1/crates/tokio/1.53.2/download
+tokio@1.53.3 (MIT)
+Source: https://crates.io/api/v1/crates/tokio/1.53.3/download
 
 --- LICENSE ---
 MIT License
