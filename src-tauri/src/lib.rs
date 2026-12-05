@@ -852,10 +852,8 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             inner.dashboard.settings.providers.codex && inner.codex_schedule.due(now, force);
         let read_grok =
             inner.dashboard.settings.providers.grok && inner.grok_schedule.due(now, force);
-        let read_claude = inner.dashboard.settings.providers.claude
-            && inner
-                .claude_schedule
-                .due(now, force && inner.dashboard.claude_usage_error.is_none());
+        let read_claude =
+            inner.dashboard.settings.providers.claude && inner.claude_schedule.due(now, force);
         let read_openrouter = inner.dashboard.settings.providers.openrouter
             && inner.dashboard.openrouter_configured
             && !inner.openrouter_setup
