@@ -19,6 +19,14 @@ pub async fn read_usage_response<R: AsyncBufRead + Unpin>(reader: &mut R) -> Res
             continue;
         }
         let response = &value["response"];
+        if response["subtype"] == "success"
+            && response["response"]["rate_limits_available"] == false
+            && response["response"]["subscription_type"].is_null()
+        {
+            // No subscription: the sign-in ended (Claude Code ends one after a time limit) or
+            // Claude Code uses an API key, which has no subscription allowances to read.
+            return Err("Claude Code is signed out of your Claude subscription, so these allowances are out of date. Run claude auth login in a terminal, then press Refresh.".into());
+        }
         if response["subtype"] != "success" || response["response"]["rate_limits_available"] != true
         {
             return Err("Claude could not read subscription allowances. Check claude auth status and retry later.".into());
@@ -289,6 +297,45 @@ pub fn normalize_usage_cache(value: Value, now: u64) -> Result<Value, String> {
                 json!({"id":id,"label":label,"usedPercent":used,"remainingPercent":100.0-used,
                 "durationMins":minutes,"resetsAt":reset}),
             );
+        }
+    }
+    // Per-model weekly limits (such as Fable) appear only in the newer limits list.
+    for limit in cache["utilization"]["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|limit| limit["kind"] == "weekly_scoped")
+    {
+        let Some(name) = limit["scope"]["model"]["display_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 40
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')
+            })
+        else {
+            continue;
+        };
+        let id = format!("seven_day_{}", name.to_ascii_lowercase().replace(' ', "_"));
+        let used = limit["percent"]
+            .as_f64()
+            .filter(|used| used.is_finite() && *used >= 0.0)
+            .map(|used| used.min(100.0));
+        let reset = limit["resets_at"]
+            .as_str()
+            .and_then(|text| {
+                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .and_then(|at| u64::try_from(at.unix_timestamp()).ok());
+        let (Some(used), Some(reset)) = (used, reset) else {
+            continue;
+        };
+        if reset > now && !windows.iter().any(|window| window["id"] == id.as_str()) {
+            windows.push(json!({"id":id,"label":format!("7-day {name} allowance"),
+                "usedPercent":used,"remainingPercent":100.0-used,
+                "durationMins":10080,"resetsAt":reset}));
         }
     }
     if cache["utilization"].get("five_hour").is_none()
@@ -708,6 +755,47 @@ mod tests {
                 .unwrap_err();
             assert!(!result.contains("private provider text"));
         });
+    }
+
+    #[test]
+    fn signed_out_cli_reply_says_to_sign_in_again() {
+        tauri::async_runtime::block_on(async {
+            // Reply of Claude Code 2.1.336 after its sign-in ended.
+            let input=b"{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"m-dash-usage\",\"response\":{\"subscription_type\":null,\"rate_limits_available\":false,\"rate_limits\":null}}}
+";
+            let error = read_usage_response(&mut tokio::io::BufReader::new(&input[..]))
+                .await
+                .unwrap_err();
+            assert!(error.contains("signed out"), "{error}");
+            assert!(error.contains("claude auth login"), "{error}");
+        });
+    }
+
+    #[test]
+    fn model_scoped_weekly_limits_are_shown_beside_the_account_windows() {
+        // Claude Code 2.1.336 reports per-model weekly limits only in utilization.limits.
+        let value = json!({"oauthAccount":{"accountUuid":"one","organizationUuid":"org"},
+            "cachedUsageUtilization":{"accountUuid":"one","fetchedAtMs":1000000,"utilization":{
+                "five_hour":{"utilization":5,"resets_at":"1970-01-01T01:00:00Z"},
+                "seven_day":{"utilization":3,"resets_at":"1970-01-03T00:00:00Z"},
+                "seven_day_opus":null,
+                "limits":[
+                    {"kind":"session","percent":5,"resets_at":"1970-01-01T01:00:00Z","scope":null},
+                    {"kind":"weekly_all","percent":3,"resets_at":"1970-01-03T00:00:00Z","scope":null},
+                    {"kind":"weekly_scoped","percent":4,"percent_precise":4.2,"resets_at":"1970-01-03T00:00:00Z",
+                        "scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}},
+                    {"kind":"weekly_scoped","percent":"bad","resets_at":"1970-01-03T00:00:00Z",
+                        "scope":{"model":{"display_name":"Broken"}}},
+                    {"kind":"weekly_scoped","percent":9,"resets_at":"1970-01-03T00:00:00Z",
+                        "scope":{"model":{"display_name":"../<b>"}}}]}}});
+        let snapshot = normalize_usage_cache(value, 1000).unwrap();
+        let windows = snapshot["windows"].as_array().unwrap();
+        let ids: Vec<_> = windows.iter().map(|w| w["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["five_hour", "seven_day", "seven_day_fable"]);
+        assert_eq!(windows[2]["label"], "7-day Fable allowance");
+        assert_eq!(windows[2]["usedPercent"], 4.0);
+        assert_eq!(windows[2]["durationMins"], 10080);
+        assert_eq!(windows[2]["resetsAt"], 172800);
     }
 
     #[test]

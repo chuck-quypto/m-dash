@@ -6,10 +6,21 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+### Added
+- Claude per-model weekly limits (such as the weekly Fable limit that Claude's
+  `/usage` shows) now appear beside the 5-hour and 7-day allowances.
+
 ### Changed
 - Remaining and used allowance percentages are whole numbers for every
   provider on the dashboard, the compact strip and the tray tooltip. Antigravity
   showed two decimals and the tray one.
+
+### Fixed
+- When Claude Code's sign-in ends (Claude now ends a subscription sign-in after
+  about 30 days), the Claude card says it is signed out and to run
+  `claude auth login`, instead of a vague error beside old figures.
+- **Refresh** now retries Claude straight away after a failed read, so a fresh
+  reading appears as soon as you sign in again rather than up to 15 minutes later.
 
 ## [0.7.0-rc.1] - 2026-12-01
 
