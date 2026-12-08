@@ -1,6 +1,6 @@
 {
   "target": "aarch64-apple-darwin",
-  "cargoLockSha256": "7f306bea9c413c6a02b38a1aa11c64639e432f9526970b55bfc4dc3267aa3eb5",
+  "cargoLockSha256": "e88a0ce0e89f3d333e0de5dc19149c602283cf3aee00a5585651f47e56a0a590",
   "packages": [
     {
       "name": "adler2",

@@ -6,6 +6,14 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.3] - 2026-12-08
+
+Third release candidate for 0.7.0.
+
+### Fixed
+- Updated serde_json to 1.0.157, which patches two RustSec advisories
+  (RUSTSEC-2026-0649 and RUSTSEC-2026-0650) that failed the dependency check.
+
 ## [0.7.0-rc.2] - 2026-12-05
 
 Second release candidate for 0.7.0.
@@ -266,7 +274,8 @@ First public release. Targets Windows x64 and Apple Silicon macOS.
 - Android, encrypted mobile sync and the relay are experimental and are not part
   of this release.
 
-[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.2...HEAD
+[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.3...HEAD
+[0.7.0-rc.3]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.2...v0.7.0-rc.3
 [0.7.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.2
 [0.7.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.1
 [0.6.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.6.0-rc.1...v0.6.0-rc.2
