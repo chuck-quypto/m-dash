@@ -1,6 +1,6 @@
 {
   "target": "x86_64-pc-windows-msvc",
-  "cargoLockSha256": "6fad4d72ec31050ae986034d2a917141c622e4824d998c18fb86176a3faec561",
+  "cargoLockSha256": "7f306bea9c413c6a02b38a1aa11c64639e432f9526970b55bfc4dc3267aa3eb5",
   "packages": [
     {
       "name": "adler2",
@@ -3346,9 +3346,9 @@
     },
     {
       "name": "serde_json",
-      "version": "1.0.154",
+      "version": "1.0.157",
       "license": "MIT OR Apache-2.0",
-      "source": "https://crates.io/api/v1/crates/serde_json/1.0.154/download",
+      "source": "https://crates.io/api/v1/crates/serde_json/1.0.157/download",
       "repository": "https://github.com/serde-rs/json",
       "notices": [
         {
