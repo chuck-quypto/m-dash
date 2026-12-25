@@ -284,7 +284,7 @@ pub fn configure_relay(input: &str) -> Result<()> {
         Err("Relay setup requires Windows or macOS secure storage.".into())
     }
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_relay() -> Result<Option<String>> {
     Ok(operator()?.and_then(|v| v["endpoint"].as_str().map(str::to_owned)))
 }
