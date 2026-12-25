@@ -6,6 +6,10 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+## [0.7.0-rc.4] - 2026-12-25
+
+Fourth release candidate for 0.7.0.
+
 ### Fixed
 - The dashboard window no longer freezes ("Not responding") while a refresh is
   saving results. Window requests now run off the window's own thread.
@@ -282,7 +286,8 @@ First public release. Targets Windows x64 and Apple Silicon macOS.
 - Android, encrypted mobile sync and the relay are experimental and are not part
   of this release.
 
-[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.3...HEAD
+[Unreleased]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.4...HEAD
+[0.7.0-rc.4]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.3...v0.7.0-rc.4
 [0.7.0-rc.3]: https://github.com/chuck-quypto/m-dash/compare/v0.7.0-rc.2...v0.7.0-rc.3
 [0.7.0-rc.2]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.2
 [0.7.0-rc.1]: https://github.com/chuck-quypto/m-dash/compare/v0.5.2...v0.7.0-rc.1
