@@ -230,7 +230,7 @@ fn status(channel: Option<Channel>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn usage_relay_status() -> Result<Value> {
     Ok(status(load()?))
 }
@@ -263,7 +263,7 @@ pub async fn usage_relay_create(endpoint: String, enrollment: String) -> Result<
     Ok(status(Some(channel)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn usage_relay_join(code: String) -> Result<Value> {
     let channel = Channel::from_code(&code)?;
     save(Some(&channel))?;

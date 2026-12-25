@@ -22,6 +22,7 @@ pub mod mobile_sync;
 pub mod openrouter;
 pub mod settings;
 pub mod store;
+pub mod timing;
 pub mod usage;
 pub mod usage_relay;
 
@@ -40,6 +41,48 @@ use tauri::{
 };
 
 struct AppState(Mutex<Inner>);
+
+impl AppState {
+    /// Locks the collector state, noting in the timing log a slow wait or a long hold and where
+    /// it happened.
+    #[track_caller]
+    fn lock(&self) -> Result<Locked<'_>, ()> {
+        let site = std::panic::Location::caller();
+        let asked = std::time::Instant::now();
+        let guard = self.0.lock().map_err(|_| ())?;
+        let held = std::time::Instant::now();
+        timing::record(&format!("lock-wait:{}", site.line()), held - asked);
+        Ok(Locked { guard, held, site })
+    }
+}
+
+struct Locked<'a> {
+    guard: std::sync::MutexGuard<'a, Inner>,
+    held: std::time::Instant,
+    site: &'static std::panic::Location<'static>,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.guard
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        timing::record(
+            &format!("lock-held:{}", self.site.line()),
+            self.held.elapsed(),
+        );
+    }
+}
 #[derive(Default)]
 struct CompactState(Mutex<Option<Vec<compact::Allowance>>>);
 struct Inner {
@@ -194,12 +237,11 @@ fn publish_dashboard(app: &tauri::AppHandle, dashboard: &Dashboard) {
     publish_compact(app, dashboard);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_compact_dashboard(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<compact::Allowance>, String> {
     let inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     Ok(compact::allowances(&inner.dashboard, collector::now()))
@@ -376,7 +418,7 @@ fn update_forecasts(inner: &mut Inner) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_openrouter_settings() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -430,7 +472,6 @@ async fn connect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> 
     let state = app.state::<AppState>();
     {
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.openrouter_setup {
@@ -471,7 +512,6 @@ async fn connect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> 
                 .map_err(|error| error.message)?;
             credentials::write(&key)?;
             let mut inner = state
-                .0
                 .lock()
                 .map_err(|_| "The collector state is unavailable.")?;
             inner.dashboard.openrouter_configured = true;
@@ -491,7 +531,6 @@ async fn connect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> 
     }
     .await;
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     inner.openrouter_setup = false;
@@ -502,11 +541,10 @@ async fn connect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> 
     Ok(inner.dashboard.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn disconnect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     if inner.openrouter_setup {
@@ -522,11 +560,10 @@ fn disconnect_openrouter(app: tauri::AppHandle) -> Result<Dashboard, String> {
     Ok(inner.dashboard.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_claude_enabled(app: tauri::AppHandle, enabled: bool) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     if enabled && !inner.dashboard.settings.providers.claude {
@@ -543,11 +580,10 @@ fn set_claude_enabled(app: tauri::AppHandle, enabled: bool) -> Result<Dashboard,
     Ok(inner.dashboard.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_ledger_days(app: tauri::AppHandle, days: u64) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     inner.store.save_ledger_days(days)?;
@@ -591,7 +627,7 @@ fn ledger_day(date: &str) -> Result<i64, String> {
         .map_err(|_| invalid())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_ledger_mark(
     app: tauri::AppHandle,
     provider: String,
@@ -601,7 +637,6 @@ fn add_ledger_mark(
 ) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     let account = ledger_account(&inner, &provider)?;
@@ -615,7 +650,7 @@ fn add_ledger_mark(
     Ok(inner.dashboard.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_ledger_mark(
     app: tauri::AppHandle,
     provider: String,
@@ -624,7 +659,6 @@ fn remove_ledger_mark(
 ) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     let account = ledger_account(&inner, &provider)?;
@@ -634,11 +668,10 @@ fn remove_ledger_mark(
     Ok(inner.dashboard.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<Dashboard, String> {
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     if inner.openrouter_setup {
@@ -669,7 +702,6 @@ async fn set_claude_ping(
     let state = app.state::<AppState>();
     let (generation, ping_generation) = {
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if !enabled {
@@ -700,7 +732,6 @@ async fn set_claude_ping(
         return Err("Automatic pings currently support Claude Pro and Max subscriptions.".into());
     }
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     if inner.settings_generation != generation || inner.ping_generation != ping_generation {
@@ -724,7 +755,6 @@ async fn maybe_ping_claude(
     let state = app.state::<AppState>();
     let ping_generation = {
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.settings_generation != generation || !inner.dashboard.settings.providers.claude {
@@ -745,7 +775,6 @@ async fn maybe_ping_claude(
     };
     let (attempt, started) = {
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.settings_generation != generation
@@ -801,7 +830,6 @@ async fn maybe_ping_claude(
         Err(message) => Err(message),
     };
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     let mut candidate = inner.ping.clone();
@@ -813,10 +841,9 @@ async fn maybe_ping_claude(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_dashboard(state: tauri::State<'_, AppState>) -> Result<Dashboard, String> {
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     update_forecasts(&mut inner);
@@ -841,7 +868,6 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         log_scan_generation,
     ) = {
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.dashboard.refreshing {
@@ -885,6 +911,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             inner.log_scan_generation,
         )
     };
+    let mut steps = timing::Steps::new("refresh");
     let grok_task = read_grok.then(|| tauri::async_runtime::spawn(collector::collect_grok()));
     let claude_task = read_claude.then(|| tauri::async_runtime::spawn(claude::collect()));
     let openrouter_task =
@@ -898,7 +925,6 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
     if read_codex {
         let mut result = collector::collect().await;
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.settings_generation == settings_generation {
@@ -929,12 +955,12 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             publish_dashboard(&app, &inner.dashboard);
         }
     }
+    steps.step("codex");
     if let Some(task) = openrouter_task {
         let result = task
             .await
             .unwrap_or_else(|_| Err("The OpenRouter collector stopped. Refresh to retry.".into()));
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.openrouter_generation == openrouter_generation {
@@ -975,12 +1001,12 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             publish_dashboard(&app, &inner.dashboard);
         }
     }
+    steps.step("openrouter");
     if let Some(task) = grok_task {
         let result = task.await.unwrap_or_else(|_| {
             Err("The Grok collector stopped unexpectedly. Refresh to retry.".into())
         });
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.settings_generation == settings_generation {
@@ -1000,6 +1026,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             publish_dashboard(&app, &inner.dashboard);
         }
     }
+    steps.step("grok");
     let mut claude_reading = None;
     if let Some(task) = claude_task {
         let result = task.await.unwrap_or_else(|_| {
@@ -1008,7 +1035,6 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         claude_reading = result.as_ref().ok().cloned();
         {
             let mut inner = state
-                .0
                 .lock()
                 .map_err(|_| "The collector state is unavailable.")?;
             if inner.settings_generation == settings_generation {
@@ -1032,6 +1058,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             }
         }
     }
+    steps.step("claude");
     let mut antigravity_reading = None;
     if let Some(task) = antigravity_task {
         let mut result = task.await.unwrap_or_else(|_| {
@@ -1039,7 +1066,6 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         });
         antigravity_reading = result.as_ref().ok().cloned();
         let mut inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         if inner.settings_generation == settings_generation {
@@ -1064,6 +1090,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             publish_dashboard(&app, &inner.dashboard);
         }
     }
+    steps.step("antigravity");
     let claude_log_account = claude_reading
         .as_ref()
         .and_then(|snapshot| snapshot["accountId"].as_str());
@@ -1079,6 +1106,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         collector::current_codex_limits(),
     )
     .await;
+    steps.step("codex-logs");
     read_local_logs(
         &state,
         Kind::Claude,
@@ -1093,6 +1121,7 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         },
     )
     .await;
+    steps.step("claude-logs");
     // The three Antigravity log folders share one account: scan them all, then confirm once.
     let mut antigravity_scans = Vec::new();
     for kind in [
@@ -1118,16 +1147,16 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
             credit_local_logs(&state, kind, log_scan_generation, scan, &current);
         }
     }
-    if let Ok(mut inner) = state.0.lock() {
+    if let Ok(mut inner) = state.lock() {
         if let Some(mut snapshot) = inner.dashboard.antigravity.clone() {
             if inner.store.attach_usage_history(&mut snapshot).is_ok() {
                 inner.dashboard.antigravity = Some(snapshot);
             }
         }
     }
+    steps.step("antigravity-logs");
     let me = {
         let inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         usage_relay::Device {
@@ -1143,7 +1172,6 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
     let relay = usage_relay::sync(
         |apply| {
             let mut inner = state
-                .0
                 .lock()
                 .map_err(|_| "The collector state is unavailable.".to_string())?;
             apply(&mut inner.store)
@@ -1151,8 +1179,8 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
         me,
     )
     .await;
+    steps.step("usage-relay");
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     inner.dashboard.refreshing = false;
@@ -1172,13 +1200,15 @@ async fn refresh(app: tauri::AppHandle, force: bool) -> Result<Dashboard, String
     update_consistency(&mut inner, now);
     inner.update_next_refresh();
     publish_dashboard(&app, &inner.dashboard);
+    steps.step("ledgers");
+    steps.finish();
     let dashboard = inner.dashboard.clone();
     if let Some(snapshot) = claude_reading.filter(|_| !inner.ping_running) {
         inner.ping_running = true;
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             let result = maybe_ping_claude(&handle, &snapshot, settings_generation).await;
-            if let Ok(mut inner) = handle.state::<AppState>().0.lock() {
+            if let Ok(mut inner) = handle.state::<AppState>().lock() {
                 inner.ping_running = false;
                 if let Err(message) = result {
                     inner.ping.message = message;
@@ -1252,7 +1282,6 @@ async fn review_away_usage(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let inner = state
-            .0
             .lock()
             .map_err(|_| "The collector state is unavailable.")?;
         let now = collector::now();
@@ -1298,11 +1327,10 @@ fn system_name() -> String {
 }
 
 /// A page of the account's usage rows, or with `csv` every matching row as CSV text.
-#[tauri::command]
+#[tauri::command(async)]
 fn usage_breakdowns(app: tauri::AppHandle, days: u64) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
     let inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     let accounts = ledger_snapshots(&inner.dashboard)
@@ -1313,7 +1341,7 @@ fn usage_breakdowns(app: tauri::AppHandle, days: u64) -> Result<serde_json::Valu
         .usage_breakdowns(&accounts, days, collector::now())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn usage_list(
     app: tauri::AppHandle,
     provider: String,
@@ -1322,7 +1350,6 @@ fn usage_list(
 ) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
     let inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     let account = ledger_account(&inner, &provider)?;
@@ -1331,7 +1358,7 @@ fn usage_list(
         .usage_list(&account, &filter, collector::now(), csv)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_device_name(app: tauri::AppHandle, name: String) -> Result<Dashboard, String> {
     let name = name.trim();
     if name.chars().count() > 64 {
@@ -1339,7 +1366,6 @@ fn set_device_name(app: tauri::AppHandle, name: String) -> Result<Dashboard, Str
     }
     let state = app.state::<AppState>();
     let mut inner = state
-        .0
         .lock()
         .map_err(|_| "The collector state is unavailable.")?;
     inner.store.save_setting("device-name", name)?;
@@ -1366,7 +1392,7 @@ async fn scan_local_logs(
     root: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<(String, local_logs::Scan)> {
     let (account, cursors) = {
-        let inner = state.0.lock().ok()?;
+        let inner = state.lock().ok()?;
         let account = inner.local_log_account(kind, generation, confirmed)?;
         (
             account.to_owned(),
@@ -1379,7 +1405,7 @@ async fn scan_local_logs(
         tauri::async_runtime::spawn_blocking(move || local_logs::scan(kind, &root, &cursors, now))
             .await
             .ok()?;
-    let owned = state.0.lock().is_ok_and(|inner| {
+    let owned = state.lock().is_ok_and(|inner| {
         inner
             .local_log_account(kind, generation, confirmed)
             .is_some()
@@ -1399,7 +1425,7 @@ fn credit_local_logs(
         .as_ref()
         .ok()
         .and_then(|snapshot| snapshot["accountId"].as_str());
-    if let Ok(mut inner) = state.0.lock() {
+    if let Ok(mut inner) = state.lock() {
         let _ = inner.finish_log_scan(kind, &account, generation, confirmed, scan);
     }
 }
@@ -1441,15 +1467,21 @@ pub fn run() {
             }
             let directory = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            timing::init(&directory);
+            let mut steps = timing::Steps::new("setup");
             let mut store = store::Store::open(&directory.join("usage.sqlite"))
                 .map_err(std::io::Error::other)?;
+            steps.step("open-store");
             // Best-effort: a failed prune rolls back and leaves history intact.
             let _ = store.prune(collector::now());
+            steps.step("prune");
             let mut snapshot = store.latest("codex").map_err(std::io::Error::other)?;
             if let Some(snapshot) = &mut snapshot { store.attach_history(snapshot).map_err(std::io::Error::other)?; }
             let mut openrouter = store.latest("openrouter").map_err(std::io::Error::other)?;
             if let Some(snapshot) = &mut openrouter { store.attach_history(snapshot).map_err(std::io::Error::other)?; }
+            steps.step("load-history");
             let credential = credentials::read();
+            steps.step("read-credential");
             let openrouter_configured = credential.as_ref().is_ok_and(|key|key.is_some());
             let openrouter_error = credential.err();
             let grok = store.latest("grok").map_err(std::io::Error::other)?;
@@ -1458,8 +1490,10 @@ pub fn run() {
                 let _ = store.attach_usage_history(snapshot);
             }
             let mut claude = store.claude_snapshot().map_err(std::io::Error::other)?;
+            steps.step("load-snapshots");
             let receiver = claude_setup::settings_path().and_then(|path| claude_setup::prepare_receiver(&directory, &path, claude_setup::PORT));
             let claude_enabled = receiver.is_ok() && claude_setup::settings_path().and_then(|path| claude_setup::enabled(&directory,&path)).unwrap_or(false);
+            steps.step("claude-receiver");
             let previous_settings = store.settings().map_err(std::io::Error::other)?;
             let existing = Providers { codex: snapshot.is_some(), claude: claude.is_some() || claude_enabled, grok: grok.is_some(), openrouter: openrouter.is_some() || openrouter_configured, antigravity: antigravity.is_some() };
             let needs_setup = previous_settings.is_none() && !existing.any();
@@ -1471,6 +1505,7 @@ pub fn run() {
                     claude = store.claude_snapshot().map_err(std::io::Error::other)?;
                 }
             }
+            steps.step("claude-usage-cache");
             let claude_receiver_ready = receiver.is_ok();
             let claude_error = match &receiver {
                 Ok((_, config)) if config.suspended => Some(claude_setup::FEED_SUSPENDED.into()),
@@ -1527,7 +1562,7 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let receive:claude_server::Receiver = Arc::new(move |kind,value| {
                     let state = handle.state::<AppState>();
-                    let mut inner = state.0.lock().map_err(|_| "The local store is unavailable.")?;
+                    let mut inner = state.lock().map_err(|_| "The local store is unavailable.")?;
                     if !inner.dashboard.settings.providers.claude || !inner.dashboard.claude_enabled { return Ok(()) }
                     let result = if kind == "logs" { inner.store.ingest_claude_telemetry(value,collector::now()) }
                         else { inner.store.ingest_claude_statusline(value,collector::now()) };
@@ -1551,7 +1586,7 @@ pub fn run() {
                     };
                     if result.is_err() {
                         let state = handle.state::<AppState>();
-                        if let Ok(mut inner) = state.0.lock() {
+                        if let Ok(mut inner) = state.lock() {
                             inner.claude_receiver_ready = false;
                             inner.dashboard.claude_enabled = false;
                             let cleanup = claude_setup::settings_path().and_then(|path| claude_setup::suspend(&inner.directory, &path));
@@ -1564,6 +1599,7 @@ pub fn run() {
                     }
                 });
             }
+            steps.step("load-state");
             let show = MenuItem::with_id(app, "show", "Open m-dash", true, None::<&str>)?;
             let refresh_item =
                 MenuItem::with_id(app, "refresh", "Refresh accounts", true, None::<&str>)?;
@@ -1596,10 +1632,12 @@ pub fn run() {
             if tray.is_err() { eprintln!("The desktop tray is unavailable. Closing m-dash will quit; minimize for the compact strip."); }
             #[cfg(not(target_os = "linux"))]
             tray?;
+            steps.step("tray");
+            steps.finish();
             let sync_handle=app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let dashboard=sync_handle.state::<AppState>().0.lock().ok().map(|i|i.dashboard.clone());
+                    let dashboard=sync_handle.state::<AppState>().lock().ok().map(|i|i.dashboard.clone());
                     if let Some(dashboard)=dashboard {
                         let result=mobile_sync::publish(&sync_handle.state::<mobile_sync::State>(),&dashboard).await;
                         let _=sync_handle.emit("mobile-sync-status",result.err());
@@ -1612,7 +1650,7 @@ pub fn run() {
                 loop {
                     let due = {
                         let state = handle.state::<AppState>();
-                        let inner = match state.0.lock() {
+                        let inner = match state.lock() {
                             Ok(inner) => inner,
                             Err(_) => break,
                         };
@@ -1842,7 +1880,6 @@ mod log_consent_tests {
         let state = AppState(Mutex::new(inner));
         let rows = |account: &str| {
             state
-                .0
                 .lock()
                 .unwrap()
                 .store
@@ -1851,7 +1888,6 @@ mod log_consent_tests {
         };
         let positions = || {
             state
-                .0
                 .lock()
                 .unwrap()
                 .store
@@ -1881,7 +1917,7 @@ mod log_consent_tests {
 
         let reading_b = json!({"accountId":b,"quotaObservedAt":now,"windows":[]});
         {
-            let mut inner = state.0.lock().unwrap();
+            let mut inner = state.lock().unwrap();
             inner.dashboard.claude = inner
                 .store
                 .ingest_claude_usage(reading_b.clone(), now)

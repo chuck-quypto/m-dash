@@ -6,6 +6,14 @@ Notable changes to the m-dash desktop app. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The dashboard window no longer freezes ("Not responding") while a refresh is
+  saving results. Window requests now run off the window's own thread.
+
+### Added
+- m-dash notes slow startup steps and long refresh waits in `timing.log` in its
+  data folder (step names and durations only), so a slow launch can be traced.
+
 ## [0.7.0-rc.3] - 2026-12-08
 
 Third release candidate for 0.7.0.
